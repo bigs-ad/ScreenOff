@@ -1,0 +1,4 @@
+*.exe
+/dist/
+/plans.json
+__pycache__/
