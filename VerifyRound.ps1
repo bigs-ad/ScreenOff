@@ -1,9 +1,13 @@
-param([string]$Executable=(Join-Path $PSScriptRoot '息屏助手.exe'))
+param([string]$Executable=(Join-Path $PSScriptRoot '息屏助手.exe'),[switch]$IdleWindowsOnly,[switch]$HotKeyOnly,[switch]$DrawerResizeOnly)
 $ErrorActionPreference='Stop'
 Add-Type -AssemblyName UIAutomationClient,UIAutomationTypes,System.Drawing
 Add-Type @'
 using System;using System.Runtime.InteropServices;
 public class RoundWindow {
+ [DllImport("user32")] public static extern void keybd_event(byte key,byte scan,uint flags,UIntPtr extra);
+ [DllImport("user32")] public static extern bool RegisterHotKey(IntPtr window,int id,uint modifiers,uint key);
+ [DllImport("user32")] public static extern bool UnregisterHotKey(IntPtr window,int id);
+ [DllImport("user32")] public static extern bool SetForegroundWindow(IntPtr window);
  [DllImport("user32")] public static extern IntPtr SendMessage(IntPtr h,int msg,IntPtr w,IntPtr l);
  [DllImport("user32")] public static extern bool SetCursorPos(int x,int y);
  [DllImport("user32")] public static extern void mouse_event(uint flags,uint dx,uint dy,uint data,UIntPtr extra);
@@ -36,6 +40,7 @@ function Launch {
  $script:p=Start-Process $Executable '--simulate' -PassThru
  for($i=0;$i -lt 60;$i++){Start-Sleep -Milliseconds 150;$p.Refresh();if($p.MainWindowHandle -ne 0 -and $p.MainWindowTitle -eq '息屏助手 · 测试'){break};if($p.HasExited){throw "启动失败 $($p.ExitCode)"}}
  $script:r=[System.Windows.Automation.AutomationElement]::FromHandle($p.MainWindowHandle)
+ for($i=0;$i -lt 40;$i++){if(El '计划列表'){break};Start-Sleep -Milliseconds 75}
 }
 function DrawerHost {
  $ae=[System.Windows.Automation.AutomationElement]
@@ -81,6 +86,191 @@ function ReadRows {for($i=0;$i -lt 5;$i++){try{return ([IO.File]::ReadAllText($f
 function Snap($name){[IO.Directory]::CreateDirectory($env:SCREENOFF_TEST_DIR)|Out-Null;$b=$r.Current.BoundingRectangle;$bmp=[Drawing.Bitmap]::new([int]$b.Width,[int]$b.Height);$g=[Drawing.Graphics]::FromImage($bmp);$dc=$g.GetHdc();try{[RoundWindow]::PrintWindow($p.MainWindowHandle,$dc,2)|Out-Null}finally{$g.ReleaseHdc($dc)};$bmp.Save((Join-Path $env:SCREENOFF_TEST_DIR $name));$g.Dispose();$bmp.Dispose()}
 try{
  Launch
+ if($DrawerResizeOnly){
+   Add-Type -AssemblyName System.Windows.Forms
+   $area=[Windows.Forms.Screen]::FromHandle($p.MainWindowHandle).WorkingArea
+   function DragGrip($delta){
+     $frame=$r.Current.BoundingRectangle;$g=(El '等比缩放').Current.BoundingRectangle
+     $x=[int]($g.Left-$frame.Left+3);$y=[int]($g.Top-$frame.Top+3)
+     $down=[IntPtr]($x+65536*$y);$move=[IntPtr](($x+$delta)+65536*($y+$delta))
+     [RoundWindow]::SendMessage($p.MainWindowHandle,513,1,$down)|Out-Null
+     [RoundWindow]::SendMessage($p.MainWindowHandle,512,1,$move)|Out-Null
+     [RoundWindow]::SendMessage($p.MainWindowHandle,514,0,$move)|Out-Null
+     Start-Sleep -Milliseconds 200
+   }
+   foreach($left in @($false,$true)){
+     $x=if($left){$area.Right-694}else{$area.Left+4}
+     [RoundWindow]::SetWindowPos($p.MainWindowHandle,0,$x,($area.Top+4),690,617,4)|Out-Null
+     Click '计划列表'
+     Start-Sleep -Milliseconds 350
+     $frame=$r.Current.BoundingRectangle
+     Check (!(DrawerHost)) '抽屉与主面板同属一个窗口'
+     $a=El '立即息屏';$b=El '收起计划列表'
+     $startA=$a.Current.BoundingRectangle.Width;$startB=$b.Current.BoundingRectangle.Width
+     $gr=(El '等比缩放').Current.BoundingRectangle
+     $gx=[int]($gr.Left-$frame.Left+4);$gy=[int]($gr.Top-$frame.Top+4)
+     $gx+=$frame.Left;$gy+=$frame.Top
+     function PointerAt($delta){$current=$r.Current.BoundingRectangle;[int]($gx+$delta-$current.Left)+65536*[int]($gy+$delta-$current.Top)}
+     $down=PointerAt 0
+     [RoundWindow]::SendMessage($p.MainWindowHandle,513,1,$down)|Out-Null
+     $peak=0;$minWidth=$startA;$samples=0
+     function VisibleEdge($offset) {
+       $rect=$frame
+       $lo=[int][Math]::Max($area.Left,$(if($left){$rect.Left-6}else{$rect.Right-320}))
+       $hi=[int][Math]::Min($area.Right-1,$(if($left){$rect.Left+180}else{$rect.Right+6}))
+       $bmp=[Drawing.Bitmap]::new(($hi-$lo+1),1);$graphics=[Drawing.Graphics]::FromImage($bmp)
+       try{
+         $graphics.CopyFromScreen($lo,[int]($rect.Top+$rect.Height*0.47),0,0,$bmp.Size)
+         $pixels=@(for($i=0;$i -lt $bmp.Width;$i++){if(($bmp.GetPixel($i,0).ToArgb() -band 0xffffff) -eq 0x282D30){$lo+$i}})
+         if(!$pixels.Count){throw '屏幕采样未找到抽屉背景'}
+         if($left){$pixels[0]}else{$pixels[-1]}
+       }finally{$graphics.Dispose();$bmp.Dispose()}
+     }
+     $lastEdge=VisibleEdge 0;$lastOffset=0;$lastDirection=0
+     foreach($offset in @(-12,-28,-55,-80,-106,-71,-38,-15,-42,-85,-55,-21,0)){
+       $xy=PointerAt $offset
+       [RoundWindow]::SendMessage($p.MainWindowHandle,512,1,$xy)|Out-Null
+       Start-Sleep -Milliseconds 16
+       $edge=VisibleEdge $offset
+       $direction=[Math]::Sign($offset-$lastOffset)*$(if($left){-1}else{1})
+       # At the exact reversal the compositor may still present the last pre-reversal frame.
+       if($direction -eq $lastDirection -and ($edge-$lastEdge)*$direction -lt -2){throw "抽屉可见边缘反跳：$lastEdge -> $edge，拖动 $lastOffset -> $offset"}
+       $lastEdge=$edge;$lastOffset=$offset;$lastDirection=$direction
+       $aw=$a.Current.BoundingRectangle.Width;$bw=$b.Current.BoundingRectangle.Width
+       # UI Automation reads are sequential. Discard pairs that straddle a frame.
+       if($aw -ne $a.Current.BoundingRectangle.Width){continue}
+       $samples++
+       $minWidth=[Math]::Min($minWidth,$aw)
+       $peak=[Math]::Max($peak,[Math]::Abs($bw-$startB*$aw/$startA))
+     }
+     [RoundWindow]::SendMessage($p.MainWindowHandle,514,0,(PointerAt 0))|Out-Null
+     Check ($samples -ge 6 -and $minWidth -lt $startA-8 -and $peak -lt 2) "按住反复变向时两个窗口的按钮同步缩放 (左侧=$left, 样本=$samples, 差值=$peak)"
+     DragGrip -65
+     $small=$r.Current.BoundingRectangle
+     function MainX($rect){if($left){$rect.Left+$rect.Width*446/1136}else{$rect.Left}}
+     Check ([Math]::Abs((MainX $small)-(MainX $frame)) -lt 2 -and $small.Top -eq $frame.Top -and $small.Width -lt $frame.Width-20) "主面板固定原点，抽屉同步缩小 (左侧=$left)"
+     DragGrip 1800
+     $big=$r.Current.BoundingRectangle
+     Check ($big.Width -gt $small.Width -and [Math]::Abs((MainX $big)-(MainX $frame)) -lt 2 -and $big.Bottom -le $area.Bottom+1 -and $big.Right -le $area.Right+1 -and $big.Left -ge $area.Left-1) '放大在工作区边界停止'
+     Click '收起计划列表'
+     WaitFold
+     $closed=$r.Current.BoundingRectangle
+     Check ([Math]::Abs($closed.Width-$big.Width*690/1136) -lt 2 -and [Math]::Abs($closed.Left-(MainX $big)) -lt 2) '收起后保留主面板位置及缩放尺寸'
+   }
+   return
+ }
+ if($HotKeyOnly){
+   $path=Join-Path $env:SCREENOFF_TEST_DIR 'hotkey.txt'
+   Click '设置'
+   Check ([bool](El '未设置')) '快捷键默认为空'
+   Click '录制'
+   [RoundWindow]::SetForegroundWindow($p.MainWindowHandle)|Out-Null
+   function Stroke($key,$up){[RoundWindow]::keybd_event($key,0,$(if($up){2}else{0}),[UIntPtr]::Zero)}
+   function PressCombo {Stroke 17 0;Stroke 18 0;Stroke 134 0}
+   function ReleaseCombo {Stroke 134 1;Stroke 18 1;Stroke 17 1}
+   try{PressCombo;Start-Sleep -Milliseconds 250}finally{ReleaseCombo}
+   Check ((El 'Ctrl + Alt + F23') -and (Get-Content $path) -eq '3:134') '录制并保存'
+   Click '完成'
+   CloseTest
+   Launch
+   Click '设置'
+   Check ([bool](El 'Ctrl + Alt + F23')) '重启恢复'
+   Click '完成'
+   try{
+     PressCombo;Start-Sleep -Milliseconds 450
+     Check (![RoundWindow]::IsIconic($p.MainWindowHandle)) '按住不触发'
+     Stroke 134 1;Start-Sleep -Milliseconds 350
+     Check (![RoundWindow]::IsIconic($p.MainWindowHandle)) '修饰键未松开不触发'
+   }finally{ReleaseCombo}
+   Start-Sleep -Milliseconds 550
+   Check ([RoundWindow]::IsIconic($p.MainWindowHandle)) '全部松开后模拟息屏'
+   CloseTest
+   if(![RoundWindow]::RegisterHotKey([IntPtr]::Zero,110,3,134)){throw '测试键未释放'}
+   try{Launch;Click '设置';Check ((El '快捷键不可用，请重新设置') -and (Get-Content $path) -eq '3:134') '占用时提示并保留配置'}finally{[RoundWindow]::UnregisterHotKey([IntPtr]::Zero,110)|Out-Null}
+   Click '清除'
+   Check ((El '未设置') -and !(Test-Path $path)) '清除快捷键'
+   return
+ }
+ Click '分时息屏'
+ Check ((El '未设置') -and !(El '保存时段').Current.IsEnabled) '新计划无默认时间且不能直接保存'
+ function SetClockPart($name,$v){(El $name).GetCurrentPattern([System.Windows.Automation.RangeValuePattern]::Pattern).SetValue($v)}
+ SetClockPart '开始时间时' 22
+ SetClockPart '开始时间分' 0
+ SetClockPart '结束时间时' 7
+ SetClockPart '结束时间分' 0
+ SetClockPart '连续无操作时长分' 2
+ Click '保存时段'
+ Check ((ReadRows).IdleSeconds -eq 120 -and (ReadRows).EndSecond -eq 25200) '跨午夜时段独立保存'
+ Start-Sleep -Milliseconds 350
+ Click '分时息屏'
+ SetClockPart '开始时间时' 6
+ SetClockPart '开始时间分' 0
+ SetClockPart '结束时间时' 8
+ SetClockPart '结束时间分' 0
+ Check (!(El '保存时段').Current.IsEnabled) '再次新建不会沿用上次的无操作时长'
+ SetClockPart '连续无操作时长分' 5
+ Click '保存时段'
+ Check ((El '与已有时段冲突：22:00:00 至 次日 07:00:00。请调整时间。') -and @(ReadRows).Count -eq 1) '凌晨冲突保留表单且不写入'
+ SetClockPart '开始时间时' 7
+ Click '保存时段'
+ Check (@(ReadRows).Count -eq 2 -and 300 -in (ReadRows).IdleSeconds) '首尾相接可保存不同空闲时长'
+ Click '删除'
+ Click '确认删除'
+ Click '计划 22:00:00 每天 分时息屏'
+ Click '编辑'
+ Click '设置时段'
+ SetClockPart '连续无操作时长分' 3
+ Click '保存时段'
+ Check ((ReadRows).IdleSeconds -eq 180) '编辑自身不误报冲突'
+ Click '删除'
+ Click '确认删除'
+ Click '收起计划列表'
+ WaitFold
+ if($IdleWindowsOnly){
+   CloseTest
+   $now=Get-Date
+   $from=$now.AddMinutes(-5)
+   $until=$now.AddMinutes(5)
+   $window=@{Id='active';Mode=1;Minute=$from.Hour*60+$from.Minute;Second=0;IdleWindow=$true;On=$true;IdleSeconds=120;EndSecond=$until.Hour*3600+$until.Minute*60;DateTicks=$now.Date.Ticks}
+   $paused=$window.Clone();$paused.Id='paused';$paused.On=$false
+   [IO.File]::WriteAllText($file,(ConvertTo-Json -InputObject @($window,$paused)))
+   $legacy=Join-Path $env:SCREENOFF_TEST_DIR 'idle-seconds.txt'
+   [IO.File]::WriteAllText($legacy,'600')
+   $hash=(Get-FileHash $file).Hash
+   Launch
+   Start-Sleep -Milliseconds 450
+   $range=$from.ToString('HH:mm')+'–'+$(if($until.Date -gt $from.Date){'次日'})+$until.ToString('HH:mm')
+   Check ((El '当前计划') -and (El $range) -and (El '00:02:00')) '分时模式直接显示当前计划时段和阈值'
+   $remaining=$r.FindFirst([System.Windows.Automation.TreeScope]::Descendants,[System.Windows.Automation.PropertyCondition]::new([System.Windows.Automation.AutomationElement]::AutomationIdProperty,'IdleWindowRemaining'))
+   Start-Sleep -Milliseconds 2100
+   Check ([TimeSpan]::Parse($remaining.Current.Name).TotalSeconds -lt 120) '距息屏按实际空闲时间递减'
+   [RoundWindow]::mouse_event(1,1,0,0,[UIntPtr]::Zero)
+   Start-Sleep -Milliseconds 350
+   Check ($remaining.Current.Name -eq '00:02:00') '鼠标输入重置倒数'
+   [RoundWindow]::SetWindowPos($p.MainWindowHandle,0,0,0,490,438,6)|Out-Null
+   Start-Sleep -Milliseconds 200
+   foreach($name in @('当前计划',$range,'无操作时长','距息屏')){
+     $bounds=(El $name).Current.BoundingRectangle
+     Check ($r.Current.BoundingRectangle.Contains($bounds) -and $bounds.Height -lt 28) "小窗口单行显示：$name"
+   }
+   Act '启用无操作息屏' ([System.Windows.Automation.TogglePattern]::Pattern) 'Toggle'
+   SetClockPart '无操作分钟' 3
+   Start-Sleep -Milliseconds 500
+   Check ([bool](El '手动优先 · 无操作时长')) '手动接管'
+   CloseTest
+   Launch
+   Start-Sleep -Milliseconds 450
+   Check ((El '手动优先 · 无操作时长') -and (El '00:03:00')) '重启保留手动优先和独立时长'
+   Act '启用无操作息屏' ([System.Windows.Automation.TogglePattern]::Pattern) 'Toggle'
+   Start-Sleep -Milliseconds 300
+   $manualReadout=El '00:03:00'
+   Check ((El '当前计划') -and (El '00:02:00') -and (!$manualReadout -or $manualReadout.Current.IsOffscreen)) '关闭手动后恢复分时且不显示手动时长'
+   Act '定时计划总开关' ([System.Windows.Automation.TogglePattern]::Pattern) 'Toggle'
+   Start-Sleep -Milliseconds 300
+   Check ((El '分时计划已暂停') -and (El '距息屏').Current.IsOffscreen) '暂停不显示过期倒数'
+   Check ((Get-FileHash $file).Hash -eq $hash) '切换不改写任何分时计划'
+   return
+ }
  Check ([bool](El '开始 5 分钟倒计时')) '默认时长'
  $frame=$r.Current.BoundingRectangle
  $grip=(El '等比缩放').Current.BoundingRectangle
@@ -122,8 +312,7 @@ try{
  OpenRule '每天'
  Check ($r.Current.BoundingRectangle.Equals($resized) -and (El '添加计划').Current.BoundingRectangle.Equals($addRect)) '每天去除预留行，缩放后的窗口和操作区准确归位'
  $idleControl=(El '启用无操作息屏').GetCurrentPattern([System.Windows.Automation.TogglePattern]::Pattern)
- $idleSlider=(El '无操作分钟').GetCurrentPattern([System.Windows.Automation.RangeValuePattern]::Pattern)
- Check ($idleControl.Current.ToggleState -eq 'Off' -and $idleSlider.Current.Value -eq 10) '无操作息屏默认关闭、10分钟'
+ Check ($idleControl.Current.ToggleState -eq 'Off' -and (El '当前无生效计划')) '默认关闭且无生效计划'
  CloseTest
  [IO.Directory]::CreateDirectory($env:SCREENOFF_TEST_DIR)|Out-Null
  [IO.File]::WriteAllText((Join-Path $env:SCREENOFF_TEST_DIR 'idle-minutes.txt'),'4')
@@ -132,13 +321,14 @@ try{
  $idleSlider=(El '无操作分钟').GetCurrentPattern([System.Windows.Automation.RangeValuePattern]::Pattern)
  Check ($idleControl.Current.ToggleState -eq 'On' -and (El '00:04:00')) '旧设置保留为已开启的四分钟'
  $idleSlider.SetValue(0)
- Check (!(El '启用无操作息屏').Current.IsEnabled -and $idleControl.Current.ToggleState -eq 'Off') '零时长不能启用'
+ Check ($idleControl.Current.ToggleState -eq 'Off') '零时长退出手动模式'
+ $idleControl.Toggle()
+ Start-Sleep -Milliseconds 200
  (El '无操作小时').GetCurrentPattern([System.Windows.Automation.RangeValuePattern]::Pattern).SetValue(1)
  (El '无操作秒').GetCurrentPattern([System.Windows.Automation.RangeValuePattern]::Pattern).SetValue(15)
  $idleSlider.SetValue(1)
- $idleControl.Toggle()
  Start-Sleep -Milliseconds 600
- Check ((El '01:01:15') -and (Get-Content (Join-Path $env:SCREENOFF_TEST_DIR 'idle-seconds.txt')) -eq '3675') '时分秒显示与保存一致'
+ Check ((El '01:01:15') -and (Get-Content (Join-Path $env:SCREENOFF_TEST_DIR 'manual-idle-seconds.txt')) -eq '3675') '时分秒显示与保存一致'
  $button=(El '启用无操作息屏').Current.BoundingRectangle
  $startRect=(El '开始 5 分钟倒计时').Current.BoundingRectangle
  Check ($button.Top -eq $startRect.Top -and $button.Height -eq $startRect.Height -and $button.Width -gt 100) '底部启用按钮放大并与倒计时按钮对齐'
@@ -149,7 +339,7 @@ try{
  Check ((El '最小化到托盘开关').GetCurrentPattern($tog).Current.ToggleState -eq 'Off') '默认保留任务栏最小化'
  Act '最小化到托盘开关' $tog 'Toggle'
  Check ([RoundWindow]::HasTrayIcon($p.Id)) '启用后窗口打开时通知区已有图标'
- ClickAt '启动设置'
+ ClickAt '息屏助手设置'
  Check ([bool](El '完成')) '点弹框内非按钮区域不关闭'
  ClickAt '立即息屏'
  Check (!(El '完成') -and !(El '测试：已触发息屏')) '设置外侧关闭且未穿透到立即息屏'
@@ -304,17 +494,20 @@ try{
  Start-Sleep -Milliseconds 180
  $wide=$r.Current.BoundingRectangle
  $after=(El '添加计划').Current.BoundingRectangle
- $extension=(DrawerHost).Current.BoundingRectangle.Width
+ $extension=$wide.Width-$compact.Width
  function CheckDrawerDialog {
    Click '删除'
-   $hostRect=(DrawerHost).Current.BoundingRectangle
+   $hostRect=$r.Current.BoundingRectangle
+   $foldRect=(El '收起计划列表').Current.BoundingRectangle
+   if($foldRect.Left -gt (El '立即息屏').Current.BoundingRectangle.Left){$hostRect.X=$hostRect.Right-$extension}
+   $hostRect.Width=$extension
    Check ($hostRect.Contains((El '确认删除').Current.BoundingRectangle) -and $hostRect.Contains((El '取消').Current.BoundingRectangle)) '确认及取消均位于当前计划抽屉内'
    Click '取消'
    Check (!(El '确认删除') -and @(ReadRows).Count -eq 25) '取消后保留列表'
  }
  CheckDrawerDialog
  $drawerX=(El '收起计划列表').Current.BoundingRectangle.Left
- Check ($wide.Equals($compact) -and $extension -gt 200 -and $after.Equals($before) -and $drawerX -ge $wide.Right -and (El '添加计划').Current.IsEnabled) "向右展开时主窗口边界保持不变 ($compact / $wide; $before / $after; drawer=$drawerX width=$extension)"
+ Check ($extension -gt 200 -and $after.Equals($before) -and $drawerX -ge $compact.Right -and (El '添加计划').Current.IsEnabled) "向右展开时主面板保持原位"
  $scroll=(El '计划滚动列表').GetCurrentPattern([System.Windows.Automation.ScrollPattern]::Pattern)
  Check ($scroll.Current.VerticallyScrollable) '25条计划可滚动'
  $scroll.SetScrollPercent(-1,100)
@@ -327,7 +520,7 @@ try{
  Add-Type -AssemblyName PresentationFramework
  if([Windows.SystemParameters]::ClientAreaAnimation){
    $mid=$foldButton.Current.BoundingRectangle.Left
-   Check ($mid -lt $right -and $r.Current.BoundingRectangle.Width -eq $wide.Width) '空间充足时仅抽屉滑动，主窗口和标题按钮保持原位'
+   Check ($mid -lt $right -and $titleButton.Current.BoundingRectangle.Equals($titleRect)) '空间充足时仅抽屉滑动，主面板和标题按钮保持原位'
  }
  $toggle.Invoke()
  Start-Sleep -Milliseconds 250
@@ -359,7 +552,7 @@ try{
    $toggle.Invoke()
    Start-Sleep -Milliseconds 85
    $mid=$r.Current.BoundingRectangle
-   if($leftFits){Check ($titleButton.Current.BoundingRectangle.Equals($original) -and $mid.Equals($end)) '左抽屉收起时不逐帧移动窗口'}
+   if($leftFits){Check ([Math]::Abs($titleButton.Current.BoundingRectangle.Left-$original.Left) -le 1) '左抽屉收起时主面板保持原位'}
    elseif([Windows.SystemParameters]::ClientAreaAnimation){Check ($mid.Left -gt $end.Left -and $mid.Left -lt $x) '主窗口在收起途中渐进归位'}
    $toggle.Invoke()
    Start-Sleep -Milliseconds 260
