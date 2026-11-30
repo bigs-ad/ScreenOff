@@ -1,4 +1,4 @@
-param([string]$Executable=(Join-Path $PSScriptRoot '息屏助手.exe'),[switch]$IdleWindowsOnly,[switch]$HotKeyOnly,[switch]$DrawerResizeOnly)
+param([string]$Executable=(Join-Path $PSScriptRoot '息屏助手.exe'),[switch]$IdleWindowsOnly,[switch]$HotKeyOnly,[switch]$DrawerResizeOnly,[switch]$ForecastOnly)
 $ErrorActionPreference='Stop'
 Add-Type -AssemblyName UIAutomationClient,UIAutomationTypes,System.Drawing
 Add-Type @'
@@ -85,6 +85,39 @@ function CloseTest {if($p -and !$p.HasExited){$p.CloseMainWindow()|Out-Null;if(!
 function ReadRows {for($i=0;$i -lt 5;$i++){try{return ([IO.File]::ReadAllText($file) | ConvertFrom-Json)}catch [IO.IOException]{if($i -eq 4){throw};Start-Sleep -Milliseconds 100}}}
 function Snap($name){[IO.Directory]::CreateDirectory($env:SCREENOFF_TEST_DIR)|Out-Null;$b=$r.Current.BoundingRectangle;$bmp=[Drawing.Bitmap]::new([int]$b.Width,[int]$b.Height);$g=[Drawing.Graphics]::FromImage($bmp);$dc=$g.GetHdc();try{[RoundWindow]::PrintWindow($p.MainWindowHandle,$dc,2)|Out-Null}finally{$g.ReleaseHdc($dc)};$bmp.Save((Join-Path $env:SCREENOFF_TEST_DIR $name));$g.Dispose();$bmp.Dispose()}
 try{
+ if($ForecastOnly){
+   $null=New-Item -ItemType Directory $env:SCREENOFF_TEST_DIR
+   $day=(Get-Date).Date.AddDays(1)
+   $w=@{Id='w';On=$true;IdleWindow=$true;IdleSeconds=120;EndSecond=48600;DateTicks=$day.Ticks;Mode=0;Minute=720;Second=0}
+   $at=@{Id='p';On=$true;DateTicks=$day.Ticks;Mode=0;Minute=720;Second=20}
+   [IO.File]::WriteAllText($file,(ConvertTo-Json -InputObject @($at,$w)))
+   Launch
+   $c=[System.Windows.Automation.PropertyCondition]::new([System.Windows.Automation.AutomationElement]::AutomationIdProperty,'NextScreenOff')
+   function ForecastIs($value){
+     for($i=0;$i -lt 30;$i++){ $fc=$r.FindFirst([System.Windows.Automation.TreeScope]::Descendants,$c);if($fc -and $fc.Current.Name -like $value){return};Start-Sleep -Milliseconds 100 }
+     throw "预计 $value，实际 $($fc.Current.Name)"
+   }
+   ForecastIs '明天 12:00:20 · 到点计划'
+   Click '计划列表'
+   Start-Sleep -Milliseconds 350
+   Click ('计划 12:00:20 仅一次 '+$day.ToString('yyyy-MM-dd'))
+   Click '暂停'
+   ForecastIs '明天 12:02:00 · 分时息屏'
+   Click '收起计划列表'
+   WaitFold
+   Act '定时计划总开关' ([System.Windows.Automation.TogglePattern]::Pattern) 'Toggle'
+   ForecastIs '暂无'
+   Click '开始 5 分钟倒计时'
+   ForecastIs '* · 倒计时'
+   Act '启用无操作息屏' ([System.Windows.Automation.TogglePattern]::Pattern) 'Toggle'
+   (El '无操作分钟').GetCurrentPattern([System.Windows.Automation.RangeValuePattern]::Pattern).SetValue(1)
+   ForecastIs '* · 手动无操作'
+   [RoundWindow]::SetWindowPos($p.MainWindowHandle,0,0,0,490,438,6)|Out-Null
+   Start-Sleep -Milliseconds 250
+   $fc=$r.FindFirst([System.Windows.Automation.TreeScope]::Descendants,$c)
+   Check ($r.Current.BoundingRectangle.Contains($fc.Current.BoundingRectangle)) '四类来源、暂停重算、跨天和最小窗口'
+   return
+ }
  Launch
  if($DrawerResizeOnly){
    Add-Type -AssemblyName System.Windows.Forms

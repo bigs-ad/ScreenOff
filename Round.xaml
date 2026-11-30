@@ -19,4 +19,4 @@
   </Grid>
 </ControlTemplate>
 </Window.Resources>
-<Canvas ClipToBounds="True"><StackPanel Name="Workspace" Orientation="Horizontal"><Grid Name="MainSurface" Width="690" Height="617"><soft:ContinuousBorder Background="{DynamicResource Base}" BorderBrush="{DynamicResource Line}" BorderThickness="1" CornerRadius="30" Padding="15"><Viewbox Stretch="Uniform"><Grid Name="Root" Width="646" Height="573"><StackPanel Name="Main"/></Grid></Viewbox></soft:ContinuousBorder></Grid></StackPanel></Canvas></Window>
+<Canvas ClipToBounds="True"><StackPanel Name="Workspace" Orientation="Horizontal"><Grid Name="MainSurface" Width="690" Height="617"><soft:ContinuousBorder Background="{DynamicResource Base}" BorderBrush="{DynamicResource Line}" BorderThickness="1" CornerRadius="30" Padding="15"><Viewbox Stretch="Uniform"><Grid Name="Root" Width="646" Height="585"><Grid.RowDefinitions><RowDefinition Height="*"/><RowDefinition Height="30"/></Grid.RowDefinitions><StackPanel Name="Main"/></Grid></Viewbox></soft:ContinuousBorder></Grid></StackPanel></Canvas></Window>

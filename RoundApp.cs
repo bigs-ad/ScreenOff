@@ -69,7 +69,8 @@ internal sealed class RoundApp
     TextBlock idleValue;
     TextBlock idleCaption;
     StackPanel manualPane, planSummary;
-    TextBlock planState, planRule, planRange, planDelay, planRemaining;
+    TextBlock planState, planRule, planRange, planDelay, planRemaining, forecast;
+    DateTime? idlePrediction;
     StackPanel planDetails;
     Button windowPlan;
     string idleContext;
@@ -337,9 +338,15 @@ internal sealed class RoundApp
         save=Put(rr,4,Btn("添加计划",Save));cancel=Put(rr,5,Btn("取消编辑",EndEdit));cancel.Visibility=Visibility.Hidden;
         weekMask=1<<(int)DateTime.Today.DayOfWeek;rules[1].IsChecked=true;
         BuildDrawer();
-        note=Text("",13,"Mute");
-        note.Margin=new Thickness(planPanel.Padding.Left+rules[0].Margin.Left,6,32,0);
-        main.Children.Add(note);
+        var footer=Row(root,24,0,327);
+        Grid.SetRow(footer,1);
+        footer.VerticalAlignment=VerticalAlignment.Center;
+        footer.Margin=new Thickness(planPanel.Padding.Left+rules[0].Margin.Left,0,32,0);
+        note=Put(footer,0,Text("",13,"Mute"));
+        var summary=Put(footer,1,new StackPanel{Orientation=Orientation.Horizontal,HorizontalAlignment=HorizontalAlignment.Right});
+        summary.Children.Add(Text("预计下次息屏",13,"Mute"));
+        forecast=Text("暂无",14,"Accent");forecast.Margin=new Thickness(9,0,0,0);summary.Children.Add(forecast);
+        AutomationProperties.SetAutomationId(forecast,"NextScreenOff");
         try{if(File.Exists(file))plans=json.Deserialize<List<ScreenPlan>>(File.ReadAllText(file));if(plans==null||plans.Any(p=>p==null||p.Mode<0||p.Mode>2||p.Minute<0||p.Minute>=1440||p.Second<0||p.Second>59||p.DateTicks<0||p.DateTicks>DateTime.MaxValue.Date.Ticks||(p.IdleWindow&&(p.EndSecond<0||p.EndSecond>=86400||p.EndSecond==p.Minute*60+p.Second||p.IdleSeconds<=0||p.IdleSeconds>=86400))||String.IsNullOrEmpty(p.Id))||plans.GroupBy(p=>p.Id).Any(g=>g.Count()>1))throw new InvalidDataException();}
         catch(Exception){plans=new List<ScreenPlan>();locked=true;windowPlan.IsEnabled=save.IsEnabled=false;Feedback("无法读取计划，已保留原文件。");}
         if(!File.Exists(Path.Combine(folder,ManualIdleFile)) && idleSwitch.IsChecked==true){
@@ -349,7 +356,7 @@ internal sealed class RoundApp
         }
         BuildTray();
         if(File.Exists(Path.Combine(folder,"start-minimized.flag")))win.WindowState=WindowState.Minimized;
-        Render();previous=DateTime.Now;tick.Tick+=delegate{PollIdle();Tick();};tick.Start();win.Closed+=delegate{tick.Stop();if(idleDirty)SaveIdle();};
+        Render();previous=DateTime.Now;tick.Tick+=delegate{PollIdle();Tick();UpdateForecast(DateTime.Now);};tick.Start();win.Closed+=delegate{tick.Stop();if(idleDirty)SaveIdle();};
         var grip=Text("◢",14,"Mute");grip.HorizontalAlignment=HorizontalAlignment.Right;grip.VerticalAlignment=VerticalAlignment.Bottom;grip.Cursor=Cursors.SizeNWSE;
         ((Grid)win.FindName("MainSurface")).Children.Add(grip);
         Name(grip,"等比缩放");
@@ -512,6 +519,7 @@ internal sealed class RoundApp
         }catch(IOException){Feedback("无操作设置未能保存。");}catch(UnauthorizedAccessException){Feedback("无权限保存无操作设置。");}
     }
     void PollIdle(){
+        idlePrediction=null;
         if(idleDirty&&idleSave.ElapsedMilliseconds>=350)SaveIdle();
         bool manual=idleSwitch.IsChecked==true,hasWindows=plans.Any(p=>p.IdleWindow);
         bool scheduled=!manual&&hasWindows;
@@ -543,12 +551,33 @@ internal sealed class RoundApp
         uint now=unchecked((uint)Environment.TickCount);
         uint threshold=(uint)seconds*1000U;
         if(IdleDue(now,info.Time,threshold))Feedback("无操作息屏："+Off());
+        if(!idleFired)idlePrediction=time.AddMilliseconds(IdleRemaining(now,threshold));
         if(active!=null){
             uint left=IdleRemaining(now,threshold);
             var end=time.Date.AddSeconds(active.EndSecond);
             if(end<=time)end=end.AddDays(1);
+            if(idlePrediction>=end)idlePrediction=null;
             planRemaining.Text=idleFired?"已触发":left>=(end-time).TotalMilliseconds?"本时段内不触发":Fmt((int)((left+999)/1000));
         }
+    }
+    void UpdateForecast(DateTime now){
+        DateTime best=DateTime.MaxValue;string source="";
+        Action<DateTime,string> consider=(t,s)=>{if(t<best){best=t;source=s;}};
+        bool manual=idleSwitch.IsChecked==true;
+        if(plansEnabled){
+            foreach(var p in plans){
+                if(!p.On||(manual&&p.IdleWindow))continue;
+                var next=p.Next(now);
+                if(next==DateTime.MaxValue)continue;
+                if(!p.IdleWindow)consider(next,"到点计划");
+                else if(p.IdleSeconds>0&&p.IdleSeconds<(p.EndSecond-p.Minute*60-p.Second+86400)%86400)
+                    consider(next.AddSeconds(p.IdleSeconds),"分时息屏");
+            }
+        }
+        if(elapsed.IsRunning)consider(now.AddSeconds(Math.Max(0,limit-elapsed.Elapsed.TotalSeconds)),"倒计时");
+        if(idlePrediction.HasValue)consider(idlePrediction.Value,manual?"手动无操作":"分时息屏");
+        string display=best==DateTime.MaxValue?"暂无":(best.Date==now.Date?"":best.Date==now.Date.AddDays(1)?"明天 ":best.ToString("yyyy-MM-dd "))+best.ToString("HH:mm:ss")+" · "+source;
+        if(forecast.Text!=display)forecast.Text=display;
     }
     uint IdleRemaining(uint now,uint threshold){
         uint elapsed=Math.Min(unchecked(now-armedAt),unchecked(now-lastInput));
