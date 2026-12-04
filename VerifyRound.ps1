@@ -1,4 +1,4 @@
-param([string]$Executable=(Join-Path $PSScriptRoot '息屏助手.exe'),[switch]$IdleWindowsOnly,[switch]$HotKeyOnly,[switch]$DrawerResizeOnly,[switch]$ForecastOnly)
+param([string]$Executable=(Join-Path $PSScriptRoot '息屏助手.exe'),[switch]$IdleWindowsOnly,[switch]$HotKeyOnly,[switch]$DrawerResizeOnly,[switch]$ForecastOnly,[switch]$WakeOnly)
 $ErrorActionPreference='Stop'
 Add-Type -AssemblyName UIAutomationClient,UIAutomationTypes,System.Drawing
 Add-Type @'
@@ -36,11 +36,28 @@ public class RoundWindow {
 '@
 $env:SCREENOFF_TEST_DIR=Join-Path $env:TEMP ("ScreenOff-"+[guid]::NewGuid())
 $file=Join-Path $env:SCREENOFF_TEST_DIR 'plans.json'
-function Launch {
+function Launch([switch]$ExpectMinimized) {
+ $script:r=$null
  $script:p=Start-Process $Executable '--simulate' -PassThru
- for($i=0;$i -lt 60;$i++){Start-Sleep -Milliseconds 150;$p.Refresh();if($p.MainWindowHandle -ne 0 -and $p.MainWindowTitle -eq '息屏助手 · 测试'){break};if($p.HasExited){throw "启动失败 $($p.ExitCode)"}}
- $script:r=[System.Windows.Automation.AutomationElement]::FromHandle($p.MainWindowHandle)
- for($i=0;$i -lt 40;$i++){if(El '计划列表'){break};Start-Sleep -Milliseconds 75}
+ $ae=[System.Windows.Automation.AutomationElement]
+ $condition=[System.Windows.Automation.AndCondition]::new(
+   [System.Windows.Automation.PropertyCondition]::new($ae::NameProperty,'计划列表'),
+   [System.Windows.Automation.PropertyCondition]::new($ae::ControlTypeProperty,[System.Windows.Automation.ControlType]::Button))
+ $watch=[Diagnostics.Stopwatch]::StartNew()
+ do{
+   Start-Sleep -Milliseconds 100
+   $p.Refresh()
+   if($p.HasExited){throw "模拟程序启动失败：PID=$($p.Id)，ExitCode=$($p.ExitCode)"}
+   $hwnd=$p.MainWindowHandle;$title=$p.MainWindowTitle;$iconic=[RoundWindow]::IsIconic($hwnd)
+   if($hwnd -eq 0 -or $title -ne '息屏助手 · 测试'){continue}
+   try{
+     $root=$ae::FromHandle($hwnd)
+     if($root.Current.ProcessId -ne $p.Id){continue}
+     $ready=$root.FindFirst([System.Windows.Automation.TreeScope]::Descendants,$condition)
+     if(($ExpectMinimized -and $iconic) -or (!$ExpectMinimized -and !$iconic -and $ready -and $ready.Current.IsEnabled)){$script:r=$root;return}
+   }catch [System.Windows.Automation.ElementNotAvailableException]{}
+ }while($watch.Elapsed.TotalSeconds -lt 12)
+ throw "模拟窗口未就绪：PID=$($p.Id)，HWND=$hwnd，Title=$title，IsIconic=$iconic，ExpectMinimized=$ExpectMinimized，Fixture=$env:SCREENOFF_TEST_DIR"
 }
 function DrawerHost {
  $ae=[System.Windows.Automation.AutomationElement]
@@ -81,6 +98,12 @@ function OpenRule($name){
  Start-Sleep -Milliseconds 150
 }
 function Check($b,$s){if(!$b){throw $s};"通过: $s"}
+function SetPlanTime($time){
+ foreach($field in 'Hour','Minute','Second'){
+   $label=@{Hour='小时';Minute='分钟';Second='秒'}[$field]
+   (El ("计划"+$label)).GetCurrentPattern([System.Windows.Automation.RangeValuePattern]::Pattern).SetValue($time.$field)
+ }
+}
 function CloseTest {if($p -and !$p.HasExited){$p.CloseMainWindow()|Out-Null;if(!$p.WaitForExit(3000)){$p.Kill()}}}
 function ReadRows {for($i=0;$i -lt 5;$i++){try{return ([IO.File]::ReadAllText($file) | ConvertFrom-Json)}catch [IO.IOException]{if($i -eq 4){throw};Start-Sleep -Milliseconds 100}}}
 function Snap($name){[IO.Directory]::CreateDirectory($env:SCREENOFF_TEST_DIR)|Out-Null;$b=$r.Current.BoundingRectangle;$bmp=[Drawing.Bitmap]::new([int]$b.Width,[int]$b.Height);$g=[Drawing.Graphics]::FromImage($bmp);$dc=$g.GetHdc();try{[RoundWindow]::PrintWindow($p.MainWindowHandle,$dc,2)|Out-Null}finally{$g.ReleaseHdc($dc)};$bmp.Save((Join-Path $env:SCREENOFF_TEST_DIR $name));$g.Dispose();$bmp.Dispose()}
@@ -119,6 +142,68 @@ try{
    return
  }
  Launch
+ if($WakeOnly){
+   $pick=[System.Windows.Automation.SelectionItemPattern]::Pattern
+   $tog=[System.Windows.Automation.TogglePattern]::Pattern
+   $forecast=[System.Windows.Automation.PropertyCondition]::new([System.Windows.Automation.AutomationElement]::AutomationIdProperty,'NextScreenOff')
+   $later=(Get-Date).AddMinutes(10)
+   Check ((El '计划动作：息屏').GetCurrentPattern($pick).Current.IsSelected) '新增计划默认息屏'
+   Check (!(El '立即亮屏') -and !(El '倒计时亮屏')) '未新增即时或倒计时亮屏入口'
+   SelectOption '计划动作：亮屏'
+   SetPlanTime $later
+   Click '添加计划'
+   Start-Sleep -Milliseconds 350
+   $saved=ReadRows
+   Check ($saved.Wake -and $saved.Mode -eq 1 -and (El '收起计划列表') -and (El ('计划 '+$later.ToString('HH:mm:ss')+' 每天 亮屏'))) '创建每天定时亮屏，抽屉内标明动作'
+   $nextWakeText='下次亮屏 '+$later.ToString($(if($later.Date -eq (Get-Date).Date){'HH:mm:ss'}else{'yyyy-MM-dd HH:mm:ss'}))
+   Check ([bool](El $nextWakeText)) '抽屉单独显示下次亮屏时间'
+   Check ($r.FindFirst([System.Windows.Automation.TreeScope]::Descendants,$forecast).Current.Name -eq '暂无') '亮屏不计入预计下次息屏'
+   SelectOption '计划动作：息屏'
+   SetPlanTime $later
+   Click '添加计划'
+   $conflict=$r.FindAll([System.Windows.Automation.TreeScope]::Descendants,[System.Windows.Automation.Condition]::TrueCondition) | Where-Object { $_.Current.Name -like '*冲突*' }
+   Check ($conflict -and @(ReadRows).Count -eq 1 -and (ReadRows).Id -eq $saved.Id) '显示冲突并拒绝相反动作同一时间执行'
+   Click '编辑'
+   Check ((El '计划动作：亮屏').GetCurrentPattern($pick).Current.IsSelected) '编辑恢复亮屏动作'
+   SelectOption '计划动作：息屏'
+   Click '保存修改'
+   Start-Sleep -Milliseconds 350
+   Check (!(ReadRows).Wake -and $r.FindFirst([System.Windows.Automation.TreeScope]::Descendants,$forecast).Current.Name -like '*到点计划') '编辑改为息屏后重新参与预计'
+   Act '定时计划总开关' $tog 'Toggle'
+   Click '编辑'
+   SelectOption '计划动作：亮屏'
+   $missed=(Get-Date).AddSeconds(4)
+   SetPlanTime $missed
+   Click '保存修改'
+   while((Get-Date) -lt $missed.AddSeconds(1)){Start-Sleep -Milliseconds 150}
+   Check ((ReadRows).Wake -and (ReadRows).LastDay -eq 0) '计划总暂停不会触发到期亮屏'
+   Act '定时计划总开关' $tog 'Toggle'
+   Click '编辑'
+   $due=(Get-Date).AddSeconds(7)
+   OpenRule '仅一次'
+   $oldDate=[datetime]::new([long](ReadRows).DateTicks)
+   if($oldDate.ToString('yyyy-MM') -ne $due.ToString('yyyy-MM')){Click $(if($oldDate -lt $due){'下个月'}else{'上个月'})}
+   Click ($due.ToString('yyyy-MM-dd'))
+   SetPlanTime $due
+   Click '保存修改'
+   Check ((ReadRows).Mode -eq 0 -and (ReadRows).On -and (ReadRows).Wake) '保存指定秒数的一次性亮屏'
+   Click '暂停'
+   Click '启用'
+   Check ((ReadRows).On -and (ReadRows).LastDay -eq 0) '未来的一次性亮屏可单独暂停和恢复'
+   $deadline=$due.AddSeconds(3)
+   while((Get-Date) -lt $deadline -and (ReadRows).On){Start-Sleep -Milliseconds 150}
+   for($i=0;$i -lt 15;$i++){
+     $matches=$r.FindAll([System.Windows.Automation.TreeScope]::Descendants,[System.Windows.Automation.Condition]::TrueCondition) | Where-Object { $_.Current.Name -like '*测试：已触发亮屏*' }
+     if($matches){break};Start-Sleep -Milliseconds 100
+   }
+   Check ($matches -and !(ReadRows).On -and (ReadRows).LastDay -eq $due.Date.Ticks) '模拟亮屏真实命中且一次性计划自动执行完毕'
+   Check (![RoundWindow]::IsIconic($p.MainWindowHandle) -and (El '收起计划列表')) '亮屏不隐藏或收起原有窗口'
+   CloseTest
+   Launch
+   Start-Sleep -Milliseconds 350
+   Check (!(ReadRows).On -and (ReadRows).Wake -and (ReadRows).LastDay -eq $due.Date.Ticks) '重启保留已执行状态，不重复执行'
+   return
+ }
  if($DrawerResizeOnly){
    Add-Type -AssemblyName System.Windows.Forms
    $area=[Windows.Forms.Screen]::FromHandle($p.MainWindowHandle).WorkingArea
@@ -395,7 +480,7 @@ try{
  Click '完成'
  Click '关闭窗口'
  Check ($p.WaitForExit(3000)) '仅开启启动后最小化时关闭按钮正常退出'
- Launch
+ Launch -ExpectMinimized
  Check ([RoundWindow]::IsIconic($p.MainWindowHandle)) '关闭开机启动仍能手动启动后最小化'
  [RoundWindow]::ShowWindow($p.MainWindowHandle,9)|Out-Null
  Click '设置'
@@ -623,12 +708,6 @@ try{
  Click '设置'
  Act '最小化到托盘开关' $tog 'Toggle'
  Click '完成'
- function SetPlanTime($time){
-   foreach($field in 'Hour','Minute','Second'){
-     $label=@{Hour='小时';Minute='分钟';Second='秒'}[$field]
-     (El ("计划"+$label)).GetCurrentPattern([System.Windows.Automation.RangeValuePattern]::Pattern).SetValue($time.$field)
-   }
- }
  $missed=(Get-Date).AddSeconds(5)
  SetPlanTime $missed
  Click '添加计划'

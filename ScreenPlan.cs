@@ -9,6 +9,7 @@ public sealed class ScreenPlan
     public int Second { get; set; }
     public int Days { get; set; }
     public bool On { get; set; }
+    public bool Wake { get; set; }
     public long LastDay { get; set; }
     public bool IdleWindow { get; set; }
     public int EndSecond { get; set; }
@@ -42,6 +43,23 @@ public sealed class ScreenPlan
             }
         }
         return false;
+    }
+
+    public bool IsOppositeConflict(ScreenPlan other, DateTime now) {
+        if (!On || !other.On || IdleWindow || other.IdleWindow || Wake == other.Wake ||
+            Start != other.Start) return false;
+
+        if (Mode == 0 || other.Mode == 0) {
+            var once = Mode == 0 ? this : other;
+            var peer = Mode == 0 ? other : this;
+            var due = once.Next(now);
+            if (due == DateTime.MaxValue) return false;
+            return due.Date.Ticks != peer.LastDay && peer.Matches(due.Ticks / TimeSpan.TicksPerDay);
+        }
+        // Two recurring rules eventually coincide iff they share a weekday.
+        int days = Mode == 1 ? 127 : Days;
+        int peerDays = other.Mode == 1 ? 127 : other.Days;
+        return (days & peerDays & 127) != 0;
     }
 
     public DateTime Next(DateTime after)

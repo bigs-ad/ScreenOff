@@ -1,0 +1,47 @@
+$ErrorActionPreference = 'Stop'
+Add-Type -Path (Join-Path $PSScriptRoot 'ScreenPlan.cs')
+$now = [datetime]'2026-12-02T09:00:00'
+$monday = [datetime]'2027-01-18'
+
+function New-Plan([bool]$Wake, [int]$Mode, [int]$Days = 0, [datetime]$Day = $monday) {
+    $p = [ScreenPlan]::new()
+    $p.Wake = $Wake
+    $p.Mode = $Mode
+    $p.Days = $Days
+    $p.DateTicks = $Day.Date.Ticks
+    $p.Minute = 600
+    $p.Second = 5
+    $p.On = $true
+    $p
+}
+function Check-Pair($a, $b, [bool]$expected, $label) {
+    if ($a.IsOppositeConflict($b, $now) -ne $expected -or
+        $b.IsOppositeConflict($a, $now) -ne $expected) { throw "Failed: $label" }
+}
+
+$legacy = [System.Text.Json.JsonSerializer]::Deserialize('{"Mode":1,"Minute":600,"Second":5,"On":true}', [ScreenPlan])
+if ($legacy.Wake) { throw 'Legacy plan changed action' }
+$daily = New-Plan $true 1
+Check-Pair $daily $legacy $true 'old screen-off plan vs daily wake'
+$once = New-Plan $false 0
+$weekly = New-Plan $true 2 2
+Check-Pair $weekly $once $true 'one-off far beyond next week'
+Check-Pair (New-Plan $true 0) $once $true 'same date'
+Check-Pair (New-Plan $true 0 0 $monday.AddDays(1)) $once $false 'different dates'
+Check-Pair (New-Plan $true 2 4) $once $false 'wrong weekday'
+Check-Pair $weekly (New-Plan $false 2 6) $true 'partial weekday overlap'
+Check-Pair $weekly (New-Plan $false 2 4) $false 'disjoint weekdays'
+Check-Pair $weekly $daily $false 'same action'
+Check-Pair $weekly (New-Plan $false 0 0 $now.AddDays(-1)) $false 'expired one-off'
+$once.LastDay = $monday.Ticks
+Check-Pair $daily $once $false 'already executed one-off'
+$once.LastDay = 0
+$once.Second++
+Check-Pair $daily $once $false 'different seconds'
+$once.Second--
+$once.On = $false
+Check-Pair $daily $once $false 'disabled plan'
+$once.On = $true
+$once.IdleWindow = $true
+Check-Pair $daily $once $false 'idle window is not a fixed-time action'
+'Scheduled wake/off conflict and compatibility checks passed.'

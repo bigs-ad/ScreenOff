@@ -44,13 +44,14 @@ internal sealed class RoundApp
     bool sortByTime,sortDescending;
     Button timeHeader,nextHeader;
     bool DrawerOpen{get{return drawer!=null&&drawer.Parent!=null;}}
-    TextBlock duration, at, status, note, count;
+    TextBlock duration, at, status, note, count, nextWake;
     TextBox hours;
     Button start, save, cancel, edit, pause, delete;
     bool plansEnabled;
     readonly Slider[] sliders = new Slider[6];
     readonly TextBlock[] digits = new TextBlock[3];
     readonly RadioButton[] rules = new RadioButton[3], chips = new RadioButton[7];
+    readonly RadioButton[] pointActions = new RadioButton[2];
 
     readonly int[] presets = {1,5,15,30,60,120,180};
     readonly string[] modes = {"仅一次","每天","每周"};
@@ -81,6 +82,8 @@ internal sealed class RoundApp
     struct LastInputInfo { public uint Size, Time; }
     [DllImport("user32.dll")] static extern bool GetLastInputInfo(ref LastInputInfo info);
     [DllImport("user32")] static extern IntPtr SendMessageTimeout(IntPtr h,uint m,UIntPtr w,IntPtr l,uint flags,uint timeout,out UIntPtr result);
+    [DllImport("kernel32.dll")] static extern uint SetThreadExecutionState(uint flags);
+    const uint ES_DISPLAY_REQUIRED=0x00000002;
 
     [STAThread] static void Main(string[] args) {
         bool test = args.Contains("--simulate"), first;
@@ -161,6 +164,7 @@ internal sealed class RoundApp
             try{SetFlag(flag,!enabled);plansEnabled=enabled;previous=DateTime.Now;}
             catch(Exception){toggle.IsChecked=plansEnabled;Feedback("总开关未保存，请重试");}
             toggle.Content=plansEnabled?"已开启":"已暂停";
+            Render();
         };toggle.Checked+=changed;toggle.Unchecked+=changed;
     }
     void SetLogin(bool on){
@@ -328,7 +332,17 @@ internal sealed class RoundApp
         var ph=Row(planPane,42,96,88,134,0,16,72,115);Put(ph,0,Text("定时计划",19));BuildPlanSwitch(ph);drawerButton=Put(ph,2,Btn("计划列表",()=>{if(DrawerOpen&&!drawerClosing)CloseDrawer();else OpenDrawer();}));Name(drawerButton,"计划列表");Put(ph,5,Text("执行时间",13,"Mute"));at=Put(ph,6,Clock(25));
         var initial=DateTime.Now.AddMinutes(5);date=initial.Date;
         windowPlan=Put(ph,3,Btn("分时息屏",()=>WindowEditor(null)));
-        for(int i=3;i<6;i++){string label=i==3?"小时":i==4?"分钟":"秒";var r=Row(planPane,30,52,0);Put(r,0,Text(label,13,"Mute"));sliders[i]=Put(r,1,SliderFor("计划"+label,i==3?23:59,i==3?initial.Hour:i==4?initial.Minute:0));sliders[i].ValueChanged+=delegate{TimePreview();};}TimePreview();
+        var timing=Row(planPane,90,0,16,100);
+        var timeControls=Put(timing,0,new StackPanel());
+        for(int i=3;i<6;i++){string label=i==3?"小时":i==4?"分钟":"秒";var r=Row(timeControls,30,52,0);Put(r,0,Text(label,13,"Mute"));sliders[i]=Put(r,1,SliderFor("计划"+label,i==3?23:59,i==3?initial.Hour:i==4?initial.Minute:0));sliders[i].ValueChanged+=delegate{TimePreview();};}TimePreview();
+        var actionControls=Put(timing,2,new StackPanel());
+        Put(Row(actionControls,24,0),0,Text("到点动作",13,"Mute"));
+        for(int i=0;i<pointActions.Length;i++){
+            string label=i==0?"息屏":"亮屏";
+            var action=pointActions[i]=Put(Row(actionControls,32,0),0,new RadioButton{Content=label,GroupName="pointAction"});
+            Name(action,"计划动作："+label);
+        }
+        pointActions[0].IsChecked=true;
         var rr=Row(planPane,38,168,64,165,0,100,96);
         for(int k=0;k<3;k++){
             int mode=k;var option=rules[k]=Put(rr,k,new RadioButton{Content=modes[k],GroupName="repeat",Padding=new Thickness(5,4,5,4)});
@@ -348,7 +362,7 @@ internal sealed class RoundApp
         forecast=Text("暂无",14,"Accent");forecast.Margin=new Thickness(9,0,0,0);summary.Children.Add(forecast);
         AutomationProperties.SetAutomationId(forecast,"NextScreenOff");
         try{if(File.Exists(file))plans=json.Deserialize<List<ScreenPlan>>(File.ReadAllText(file));if(plans==null||plans.Any(p=>p==null||p.Mode<0||p.Mode>2||p.Minute<0||p.Minute>=1440||p.Second<0||p.Second>59||p.DateTicks<0||p.DateTicks>DateTime.MaxValue.Date.Ticks||(p.IdleWindow&&(p.EndSecond<0||p.EndSecond>=86400||p.EndSecond==p.Minute*60+p.Second||p.IdleSeconds<=0||p.IdleSeconds>=86400))||String.IsNullOrEmpty(p.Id))||plans.GroupBy(p=>p.Id).Any(g=>g.Count()>1))throw new InvalidDataException();}
-        catch(Exception){plans=new List<ScreenPlan>();locked=true;windowPlan.IsEnabled=save.IsEnabled=false;Feedback("无法读取计划，已保留原文件。");}
+        catch(Exception){plans=new List<ScreenPlan>();locked=true;windowPlan.IsEnabled=save.IsEnabled=false;SetPlanAction(false,false);Feedback("无法读取计划，已保留原文件。");}
         if(!File.Exists(Path.Combine(folder,ManualIdleFile)) && idleSwitch.IsChecked==true){
             // Older versions ignored the manual switch when any idle window existed.
             if(locked||plans.Any(p=>p.IdleWindow))idleSwitch.IsChecked=false;
@@ -448,6 +462,11 @@ internal sealed class RoundApp
             return "息屏请求失败，请重试";
         if(win.WindowState!=WindowState.Minimized)win.WindowState=WindowState.Minimized;
         return simulation?"测试：已触发息屏":"已发送息屏请求";
+    }
+    string WakeDisplay(){
+        if(simulation)return "测试：已触发亮屏";
+        // A single pulse resets the display idle timer without holding a power request.
+        return SetThreadExecutionState(ES_DISPLAY_REQUIRED)!=0?"已发送亮屏请求":"亮屏请求失败，请检查系统电源设置";
     }
     const string ManualIdleFile="manual-idle-seconds.txt";
     void BuildIdle(StackPanel pane){
@@ -566,7 +585,7 @@ internal sealed class RoundApp
         bool manual=idleSwitch.IsChecked==true;
         if(plansEnabled){
             foreach(var p in plans){
-                if(!p.On||(manual&&p.IdleWindow))continue;
+                if(!p.On||p.Wake||(manual&&p.IdleWindow))continue;
                 var next=p.Next(now);
                 if(next==DateTime.MaxValue)continue;
                 if(!p.IdleWindow)consider(next,"到点计划");
@@ -671,13 +690,28 @@ internal sealed class RoundApp
         foreach(var cell in ((Grid)row.Content).Children.OfType<TextBlock>())cell.SetResourceReference(TextBlock.ForegroundProperty,active?"ActiveInk":"Ink");
     }
     void RefreshRows(){foreach(var row in rows.Children.OfType<Button>())PaintRow(row);Actions();}
-    void EndEdit(){editing=null;windowPlan.IsEnabled=!locked;save.Content="添加计划";cancel.Visibility=Visibility.Hidden;RefreshRows();}
+    void SetPlanAction(bool wake,bool enabled){pointActions[wake?1:0].IsChecked=true;foreach(var option in pointActions)option.IsEnabled=enabled;}
+    void EndEdit(){editing=null;windowPlan.IsEnabled=!locked;SetPlanAction(false,!locked);save.Content="添加计划";cancel.Visibility=Visibility.Hidden;RefreshRows();}
+    bool ConflictingAction(ScreenPlan candidate,DateTime now){
+        var other=plans.Find(x=>x.Id!=candidate.Id&&candidate.IsOppositeConflict(x,now));
+        if(other==null)return false;
+        Feedback("计划冲突："+Fmt(other.Minute*60+other.Second)+" 已有"+(other.Wake?"亮屏":"息屏")+"计划。");
+        return true;
+    }
     void Save(){var old=plans.Find(x=>x.Id==editing);if(old!=null&&old.IdleWindow){WindowEditor(old);return;}var p=new ScreenPlan{Id=editing??Guid.NewGuid().ToString(),Mode=Mode,DateTicks=date.Ticks,Minute=(int)(sliders[3].Value*60+sliders[4].Value),Second=(int)sliders[5].Value,On=old==null||old.On||(old.Mode==0&&old.LastDay!=0)};
-        p.Days=weekMask;
+        p.Days=weekMask;p.Wake=pointActions[1].IsChecked==true;
         if(p.Mode==2&&p.Days==0){Feedback("请选择至少一个星期。");return;}if(p.Mode==0&&date.AddMinutes(p.Minute).AddSeconds(p.Second)<=DateTime.Now){Feedback("请选择未来的日期和时间。");return;}
+        if(ConflictingAction(p,DateTime.Now))return;
         var next=plans.Where(x=>x.Id!=p.Id).ToList();next.Add(p);if(Commit(next)){selected=p.Id;EndEdit();Render();Feedback(old==null?"计划已添加":"计划已更新");if(old==null)OpenDrawer();else if(DrawerOpen&&!drawerClosing)RevealSelected();}}
-    void Edit(){var p=Pick;if(p==null||editing!=null)return;editing=p.Id;date=new DateTime(p.DateTicks);weekMask=p.Days;rules[p.Mode].IsChecked=true;RuleChanged();sliders[3].Value=p.Minute/60;sliders[4].Value=p.Minute%60;sliders[5].Value=p.Second;windowPlan.IsEnabled=false;save.Content=p.IdleWindow?"设置时段":"保存修改";cancel.Visibility=Visibility.Visible;RefreshRows();win.Activate();sliders[3].Focus();}
-    void Pause(){var p=Pick;if(p==null)return;if(!p.On&&p.Mode==0&&p.Next(DateTime.Now)==DateTime.MaxValue&&!(p.IdleWindow&&p.ActiveForDate(DateTime.Now))){Feedback("请选择未来的时间再启用。");return;}p.On=!p.On;if(!Commit(plans))p.On=!p.On;Render();}
+    void Edit(){var p=Pick;if(p==null||editing!=null)return;editing=p.Id;date=new DateTime(p.DateTicks);weekMask=p.Days;rules[p.Mode].IsChecked=true;RuleChanged();sliders[3].Value=p.Minute/60;sliders[4].Value=p.Minute%60;sliders[5].Value=p.Second;SetPlanAction(!p.IdleWindow&&p.Wake,!p.IdleWindow);windowPlan.IsEnabled=false;save.Content=p.IdleWindow?"设置时段":"保存修改";cancel.Visibility=Visibility.Visible;RefreshRows();win.Activate();sliders[3].Focus();}
+    void Pause(){
+        var p=Pick;if(p==null)return;
+        var next=json.Deserialize<List<ScreenPlan>>(json.Serialize(plans));
+        var candidate=next.Find(x=>x.Id==p.Id);candidate.On=!p.On;
+        var now=DateTime.Now;
+        if(candidate.On&&candidate.Mode==0&&candidate.Next(now)==DateTime.MaxValue&&!(candidate.IdleWindow&&candidate.ActiveForDate(now))){Feedback("请选择未来的时间再启用。");return;}
+        if(!ConflictingAction(candidate,now)&&Commit(next))Render();
+    }
     void Actions(){var p=Pick;edit.IsEnabled=p!=null&&editing==null;pause.IsEnabled=delete.IsEnabled=p!=null;pause.Content=p==null||p.On?"暂停":"启用";}
     void SortPlans(bool byTime){
         sortDescending=sortByTime==byTime&&!sortDescending;sortByTime=byTime;Render();
@@ -686,17 +720,50 @@ internal sealed class RoundApp
     void Render(){rows.Children.Clear();var t=DateTime.Now;
         string arrow=sortDescending?" ↓":" ↑";
         timeHeader.Content="时间"+(sortByTime?arrow:"");nextHeader.Content="下次执行"+(sortByTime?"":arrow);
-        var items=plans.Select(p=>new {Plan=p,Next=p.Next(t)});
+        var items=plans.Select(p=>new {Plan=p,Next=p.Next(t)}).ToList();
         var ordered=items.OrderBy(x=>!sortByTime&&x.Next==DateTime.MaxValue)
             .ThenBy(x=>(sortDescending?-1L:1L)*(sortByTime?x.Plan.Minute*60+x.Plan.Second:x.Next.Ticks)).ThenBy(x=>x.Plan.Minute);
         foreach(var item in ordered){var p=item.Plan;var n=item.Next;string rule=modes[p.Mode];if(p.Mode==0)rule+=" "+new DateTime(p.DateTicks).ToString("yyyy-MM-dd");if(p.Mode==2)rule+=" "+String.Join("、",Enumerable.Range(1,7).Select(x=>x%7).Where(x=>(p.Days&(1<<x))!=0).Select(x=>"日一二三四五六"[x].ToString()));
-            var body=new Grid{Width=planWidths.Sum()};foreach(int w in planWidths)body.ColumnDefinitions.Add(new ColumnDefinition{Width=new GridLength(w)});int col=0;foreach(var s in p.IdleWindow?new[]{Fmt(p.Minute*60+p.Second)+"\n"+Fmt(p.EndSecond),rule+"\n空闲 "+Fmt(p.IdleSeconds),idleSwitch.IsChecked==true||!plansEnabled?"—":p.Active(t)?"时段内生效":n==DateTime.MaxValue?"—":n.ToString("yyyy-MM-dd HH:mm:ss"),!p.On||!plansEnabled?"已暂停":idleSwitch.IsChecked==true?"让位中":p.Active(t)?"生效中":n==DateTime.MaxValue?"已过期":"待生效"}:new[]{Fmt(p.Minute*60+p.Second),rule,n==DateTime.MaxValue?"—":n.ToString("yyyy-MM-dd HH:mm:ss"),p.Mode==0&&p.LastDay!=0?"已执行":!p.On?"已暂停":n==DateTime.MaxValue?"已过期":"已启用"}){var cell=Text(s,13);cell.SetResourceReference(TextBlock.ForegroundProperty,"Ink");Put(body,col++,cell);}
-            var b=new Button{Content=body,Tag=p.Id,Padding=new Thickness(3),Height=p.IdleWindow?52:32,HorizontalContentAlignment=HorizontalAlignment.Left};b.Resources["ControlCorner"]=new CornerRadius(20-8-b.Margin.Left);if(p.IdleWindow){b.ToolTip=rule+" · "+WindowRange(p)+" · 无操作 "+Fmt(p.IdleSeconds);rule+=" 分时息屏";}Name(b,"计划 "+Fmt(p.Minute*60+p.Second)+" "+rule);PaintRow(b);b.Click+=delegate{selected=p.Id;RefreshRows();};b.MouseDoubleClick+=delegate{if(editing==null){selected=p.Id;Edit();}};rows.Children.Add(b);}
+            string time=Fmt(p.Minute*60+p.Second),action=p.Wake?"亮屏":"息屏";
+            string nextTime=n==DateTime.MaxValue?"—":n.ToString("yyyy-MM-dd HH:mm:ss");
+            bool paused=!p.On||!plansEnabled;
+            string[] cells=p.IdleWindow
+                ?new[]{time+"\n"+Fmt(p.EndSecond),rule+"\n空闲 "+Fmt(p.IdleSeconds),idleSwitch.IsChecked==true||!plansEnabled?"—":p.Active(t)?"时段内生效":nextTime,paused?"已暂停":idleSwitch.IsChecked==true?"让位中":p.Active(t)?"生效中":n==DateTime.MaxValue?"已过期":"待生效"}
+                :new[]{time,action+" · "+rule,nextTime,p.Mode==0&&p.LastDay!=0?"已执行":paused?"已暂停":n==DateTime.MaxValue?"已过期":"已启用"};
+            var body=new Grid{Width=planWidths.Sum()};foreach(int w in planWidths)body.ColumnDefinitions.Add(new ColumnDefinition{Width=new GridLength(w)});
+            for(int i=0;i<cells.Length;i++)Put(body,i,Text(cells[i],13));
+            var b=new Button{Content=body,Tag=p.Id,Padding=new Thickness(3),Height=p.IdleWindow?52:32,HorizontalContentAlignment=HorizontalAlignment.Left};
+            b.Resources["ControlCorner"]=new CornerRadius(20-8-b.Margin.Left);
+            b.ToolTip=p.IdleWindow?rule+" · "+WindowRange(p)+" · 无操作 "+Fmt(p.IdleSeconds):action+" · "+rule+" · "+time;
+            Name(b,"计划 "+time+" "+rule+(p.IdleWindow?" 分时息屏":p.Wake?" 亮屏":""));
+            PaintRow(b);b.Click+=delegate{selected=p.Id;RefreshRows();};b.MouseDoubleClick+=delegate{if(editing==null){selected=p.Id;Edit();}};rows.Children.Add(b);}
+        var wakeAt=items.Where(x=>plansEnabled&&x.Plan.Wake&&!x.Plan.IdleWindow).Select(x=>x.Next).DefaultIfEmpty(DateTime.MaxValue).Min();
+        nextWake.Visibility=wakeAt==DateTime.MaxValue?Visibility.Collapsed:Visibility.Visible;
+        if(wakeAt!=DateTime.MaxValue)nextWake.Text="下次亮屏 "+wakeAt.ToString(wakeAt.Date==t.Date?"HH:mm:ss":"yyyy-MM-dd HH:mm:ss");
         if(plans.Count==0){var empty=Text("暂无执行计划",14,"Mute");empty.HorizontalAlignment=HorizontalAlignment.Center;empty.Margin=new Thickness(0,34,0,0);rows.Children.Add(empty);}count.Text=plans.Count+" 条计划";drawerButton.Content="计划列表（"+plans.Count+"）";Actions();}
     void Tick(){if(elapsed.IsRunning){int left=(int)Math.Ceiling(limit-elapsed.Elapsed.TotalSeconds);if(left<=0){elapsed.Reset();EnableDuration(true);Sync();status.Text=Off();}else duration.Text=Fmt(left);}
         var t=DateTime.Now;var prev=previous;previous=t;if(prev.Ticks/TimeSpan.TicksPerSecond==t.Ticks/TimeSpan.TicksPerSecond)return;
         bool refresh=prev.Minute!=t.Minute;
-        if(plansEnabled&&t>=prev&&(t-prev).TotalSeconds<=3){var due=plans.Where(p=>!p.IdleWindow&&p.Next(prev)<=t).Select(p=>p.Id).ToList();if(due.Count>0){refresh=true;var next=json.Deserialize<List<ScreenPlan>>(json.Serialize(plans));foreach(var p in next.Where(p=>due.Contains(p.Id))){p.LastDay=t.Date.Ticks;if(p.Mode==0)p.On=false;}if(Commit(next))Feedback(t.ToString("HH:mm:ss")+"  "+Off());}}if(refresh)Render();}
+        if(plansEnabled&&t>=prev&&(t-prev).TotalSeconds<=3){
+            var due=plans.Where(p=>p.On&&!p.IdleWindow).Select(p=>new {Plan=p,At=p.Next(prev)}).Where(d=>d.At<=t).ToList();
+            if(due.Count>0){
+                refresh=true;
+                var next=json.Deserialize<List<ScreenPlan>>(json.Serialize(plans));
+                foreach(var d in due){
+                    var p=next.Find(x=>x.Id==d.Plan.Id);
+                    p.LastDay=d.At.Date.Ticks;if(p.Mode==0)p.On=false;
+                }
+                if(Commit(next)){
+                    // If one dispatch spans several due seconds, only apply the final display state.
+                    var last=due.Max(d=>d.At);
+                    var actions=due.Where(d=>d.At==last).Select(d=>d.Plan.Wake).Distinct().ToArray();
+                    string result=actions.Length!=1?"亮屏与息屏计划冲突，已跳过":actions[0]?WakeDisplay():Off();
+                    Feedback(last.ToString("HH:mm:ss")+"  "+result);
+                }
+            }
+        }
+        if(refresh)Render();
+    }
     IInputElement restore;
     void BuildDrawer(){
         drawer=new Grid{Width=0,Height=((FrameworkElement)workspace.Children[0]).Height,ClipToBounds=true};
@@ -710,12 +777,15 @@ internal sealed class RoundApp
         pane.Width=DrawerWidth-DrawerGap-2*DrawerPad;pane.Height=drawer.Height-2*DrawerPad;
         Canvas.SetTop(pane,DrawerPad);slide.Children.Add(pane);
         var top=new StackPanel();DockPanel.SetDock(top,Dock.Top);pane.Children.Add(top);
-        var h=Row(top,46,116,0,86);Put(h,0,Text("计划列表",20));count=Put(h,1,Text("",13,"Mute"));fold=Put(h,2,Btn("收起 ›",CloseDrawer));Name(fold,"收起计划列表");
+        var h=Row(top,46,108,0,86);Put(h,0,Text("计划列表",20));
+        var listSummary=Put(h,1,new StackPanel{VerticalAlignment=VerticalAlignment.Center});
+        count=Text("",13,"Mute");nextWake=Text("",12,"Accent");listSummary.Children.Add(count);listSummary.Children.Add(nextWake);
+        fold=Put(h,2,Btn("收起 ›",CloseDrawer));Name(fold,"收起计划列表");
         var th=Row(top,34,Array.ConvertAll(planWidths,x=>(double)x));th.Margin=new Thickness(9,0,0,0);
         timeHeader=Put(th,0,Btn("时间",()=>SortPlans(true)));nextHeader=Put(th,2,Btn("下次执行",()=>SortPlans(false)));
         foreach(var b in new[]{timeHeader,nextHeader}){b.FontSize=12;b.Padding=new Thickness(2,0,2,0);b.Margin=new Thickness(0,3,5,3);}
         Name(timeHeader,"按时间排序");Name(nextHeader,"按下次执行排序");
-        Put(th,1,Text("重复规则",12,"Mute"));Put(th,3,Text("状态",12,"Mute"));
+        Put(th,1,Text("动作 / 重复",12,"Mute"));Put(th,3,Text("状态",12,"Mute"));
         var bottom=new StackPanel();DockPanel.SetDock(bottom,Dock.Bottom);pane.Children.Add(bottom);
         drawerNote=Text("",12,"Mute");bottom.Children.Add(drawerNote);
         var a=Row(bottom,40,0,0,0);edit=Put(a,0,Btn("编辑",Edit));pause=Put(a,1,Btn("暂停",Pause));delete=Put(a,2,Btn("删除",ConfirmDelete));
