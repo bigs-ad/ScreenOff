@@ -1,4 +1,4 @@
-param([string]$Executable=(Join-Path $PSScriptRoot '息屏助手.exe'),[switch]$IdleWindowsOnly,[switch]$HotKeyOnly,[switch]$DrawerResizeOnly,[switch]$ForecastOnly,[switch]$WakeOnly)
+param([string]$Executable=(Join-Path $PSScriptRoot '息屏助手.exe'),[switch]$IdleWindowsOnly,[switch]$HotKeyOnly,[switch]$DrawerResizeOnly,[switch]$ForecastOnly,[switch]$WakeOnly,[switch]$ReminderOnly)
 $ErrorActionPreference='Stop'
 Add-Type -AssemblyName UIAutomationClient,UIAutomationTypes,System.Drawing
 Add-Type @'
@@ -13,9 +13,20 @@ public class RoundWindow {
  [DllImport("user32")] public static extern void mouse_event(uint flags,uint dx,uint dy,uint data,UIntPtr extra);
  [DllImport("user32")] public static extern bool GetCursorPos(out System.Drawing.Point pt);
  [DllImport("user32")] public static extern bool IsIconic(IntPtr h);
+ [DllImport("user32")] public static extern bool IsWindowVisible(IntPtr h);
+ [DllImport("user32")] public static extern IntPtr GetForegroundWindow();
+ [DllImport("user32", CharSet=CharSet.Unicode)] static extern int GetWindowText(IntPtr h,System.Text.StringBuilder title,int size);
  delegate bool WindowVisitor(IntPtr h,IntPtr arg);
  [DllImport("user32")] static extern bool EnumWindows(WindowVisitor visit,IntPtr arg);
  [DllImport("user32")] static extern uint GetWindowThreadProcessId(IntPtr h,out int pid);
+ public static IntPtr VisibleWindow(int process,string caption){
+   IntPtr found=IntPtr.Zero;
+   EnumWindows(delegate(IntPtr h,IntPtr arg){
+     int pid;GetWindowThreadProcessId(h,out pid);if(pid!=process||!IsWindowVisible(h))return true;
+     var title=new System.Text.StringBuilder(80);GetWindowText(h,title,title.Capacity);
+     if(title.ToString()!=caption)return true;found=h;return false;
+   },IntPtr.Zero);return found;
+ }
  [StructLayout(LayoutKind.Sequential)] struct IconIdentifier {public uint size;public IntPtr window;public uint id;public Guid guid;}
  [DllImport("shell32")] static extern int Shell_NotifyIconGetRect(ref IconIdentifier icon,out System.Drawing.Rectangle rect);
  public static bool HasTrayIcon(int process){
@@ -106,7 +117,7 @@ function SetPlanTime($time){
 }
 function CloseTest {if($p -and !$p.HasExited){$p.CloseMainWindow()|Out-Null;if(!$p.WaitForExit(3000)){$p.Kill()}}}
 function ReadRows {for($i=0;$i -lt 5;$i++){try{return ([IO.File]::ReadAllText($file) | ConvertFrom-Json)}catch [IO.IOException]{if($i -eq 4){throw};Start-Sleep -Milliseconds 100}}}
-function Snap($name){[IO.Directory]::CreateDirectory($env:SCREENOFF_TEST_DIR)|Out-Null;$b=$r.Current.BoundingRectangle;$bmp=[Drawing.Bitmap]::new([int]$b.Width,[int]$b.Height);$g=[Drawing.Graphics]::FromImage($bmp);$dc=$g.GetHdc();try{[RoundWindow]::PrintWindow($p.MainWindowHandle,$dc,2)|Out-Null}finally{$g.ReleaseHdc($dc)};$bmp.Save((Join-Path $env:SCREENOFF_TEST_DIR $name));$g.Dispose();$bmp.Dispose()}
+function Snap($name,$root=$r,$windowHandle=$p.MainWindowHandle){[IO.Directory]::CreateDirectory($env:SCREENOFF_TEST_DIR)|Out-Null;$b=$root.Current.BoundingRectangle;$bmp=[Drawing.Bitmap]::new([int]$b.Width,[int]$b.Height);$g=[Drawing.Graphics]::FromImage($bmp);$dc=$g.GetHdc();try{[RoundWindow]::PrintWindow($windowHandle,$dc,2)|Out-Null}finally{$g.ReleaseHdc($dc)};$bmp.Save((Join-Path $env:SCREENOFF_TEST_DIR $name));$g.Dispose();$bmp.Dispose()}
 try{
  if($ForecastOnly){
    $null=New-Item -ItemType Directory $env:SCREENOFF_TEST_DIR
@@ -142,6 +153,96 @@ try{
    return
  }
  Launch
+ if($ReminderOnly){
+   $toggle=[System.Windows.Automation.TogglePattern]::Pattern
+   $range=[System.Windows.Automation.RangeValuePattern]::Pattern
+   $setting='定时息屏前提醒开关';$lead='息屏提醒提前秒数';$caption='即将息屏提醒'
+   Click '设置'
+   $slider=(El $lead).GetCurrentPattern($range)
+   Check ((El $setting).GetCurrentPattern($toggle).Current.ToggleState -eq 'On' -and $slider.Current.Value -eq 5 -and $slider.Current.Minimum -eq 1 -and $slider.Current.Maximum -eq 30) '默认开启提前 5 秒提醒，可选 1 至 30 秒'
+   $slider.SetValue(4)
+   Act $setting $toggle 'Toggle'
+   Click '完成'
+   CloseTest
+   Launch
+   Click '设置'
+   Check ((El $setting).GetCurrentPattern($toggle).Current.ToggleState -eq 'Off' -and (El $lead).GetCurrentPattern($range).Current.Value -eq 4) '重启保留关闭状态和自定提前量'
+   Click '完成'
+   foreach($mode in 'disabled','foreground','minimized','cancel','wake','countdown','idleWindow','tray'){
+     if($mode -ne 'disabled'){
+       CloseTest
+       if(!$p.WaitForExit(5000)){throw '上一个模拟进程尚未退出'}
+       $fixture='[]'
+       if($mode -eq 'idleWindow'){
+         $now=Get-Date;$from=[int]$now.AddMinutes(-1).TimeOfDay.TotalSeconds;$end=[int]$now.AddMinutes(30).TimeOfDay.TotalSeconds
+         $fixture=ConvertTo-Json -InputObject @(@{Id='active-idle';On=$true;Mode=1;IdleWindow=$true;Minute=[int][Math]::Floor($from/60);Second=$from%60;EndSecond=$end;IdleSeconds=4})
+       }
+       [IO.File]::WriteAllText($file,$fixture)
+       Launch
+     }
+     if($mode -in 'countdown','idleWindow'){
+       $kind=if($mode -eq 'countdown'){'倒计时'}else{'分时息屏'}
+       if($mode -eq 'countdown'){
+         (El '倒计时分钟').GetCurrentPattern($range).SetValue(0)
+         (El '倒计时秒').GetCurrentPattern($range).SetValue(4)
+         Click '开始 4 秒倒计时'
+       }
+       $key=[System.Windows.Automation.PropertyCondition]::new([System.Windows.Automation.AutomationElement]::AutomationIdProperty,'NextScreenOff')
+       $hasPrediction=$false;$until=(Get-Date).AddSeconds(5)
+       do{
+         if([RoundWindow]::VisibleWindow($p.Id,$caption) -ne 0){throw "纯$kind 不应显示到点计划提醒"}
+         $prediction=$r.FindFirst([System.Windows.Automation.TreeScope]::Descendants,$key)
+         if($prediction -and $prediction.Current.Name -like "* · $kind"){$hasPrediction=$true}
+         Start-Sleep -Milliseconds 100
+       }while((Get-Date) -lt $until)
+       Check $hasPrediction "仅有$kind 预报时不弹出到点计划提醒"
+       continue
+     }
+     if($mode -eq 'foreground' -or $mode -eq 'tray'){
+       Click '设置'
+       if($mode -eq 'foreground'){Act $setting $toggle 'Toggle'}else{Act '最小化到托盘开关' $toggle 'Toggle'}
+       Click '完成'
+     }
+     if($mode -eq 'wake'){SelectOption '计划动作：亮屏'}
+     $now=Get-Date;$due=$now.AddTicks(-($now.Ticks%[TimeSpan]::TicksPerSecond)).AddSeconds(8)
+     SetPlanTime $due
+     Click '添加计划'
+     Start-Sleep -Milliseconds 300
+     $main=$p.MainWindowHandle
+     if($mode -in 'minimized','tray'){Click '最小化';Start-Sleep -Milliseconds 250}
+     $focus=[RoundWindow]::GetForegroundWindow()
+     $samples=@();$handles=@();$fired=$null;$cancelled=$false;$dismissed=$false
+     $want=$mode -notin 'disabled','wake'
+     $deadline=$due.AddSeconds(2)
+     do{
+       $h=[RoundWindow]::VisibleWindow($p.Id,$caption);$now=Get-Date
+       if($h -ne 0){
+         if(!$want -or $dismissed -or ($now -lt $due.AddSeconds(-4.25)) -or $now -gt $due.AddMilliseconds(350)){throw "$mode 不应显示提醒：$now；执行 $due"}
+         if($h -eq [RoundWindow]::GetForegroundWindow() -or ($now -lt $due -and $focus -ne [RoundWindow]::GetForegroundWindow())){throw "$mode 提醒抢走前台焦点"}
+         if(($mode -eq 'tray' -and [RoundWindow]::IsWindowVisible($main)) -or ($mode -eq 'minimized' -and ![RoundWindow]::IsIconic($main)) -or ($mode -eq 'foreground' -and [RoundWindow]::IsIconic($main))){throw "$mode 提醒改变了主窗口状态"}
+         $handles+=$h
+         try{
+           $root=[System.Windows.Automation.AutomationElement]::FromHandle($h)
+           $nodes=$root.FindAll([System.Windows.Automation.TreeScope]::Descendants,[System.Windows.Automation.Condition]::TrueCondition)
+           foreach($node in $nodes){if($node.Current.Name -match '^还有\s*(\d+)\s*秒即将息屏$'){$samples+=[int]$Matches[1];break}}
+           if($mode -eq 'foreground' -and $samples[-1] -eq 3 -and !(Test-Path -LiteralPath (Join-Path $env:SCREENOFF_TEST_DIR '预提醒.png'))){Snap '预提醒.png' $root $h;Write-Verbose -Verbose "提醒预览：$env:SCREENOFF_TEST_DIR\预提醒.png"}
+         }catch [System.Windows.Automation.ElementNotAvailableException]{}
+         if($mode -eq 'cancel' -and !$cancelled -and $samples.Count){Click '暂停';$cancelled=$true}
+       }elseif($handles.Count){$dismissed=$true}
+       $row=ReadRows
+       if($row.LastDay -eq $due.Date.Ticks -and !$fired){$fired=Get-Date}
+       Start-Sleep -Milliseconds 90
+     }while((Get-Date) -lt $deadline -and (!($fired -or ($cancelled -and $dismissed)) -or (Get-Date) -lt $due.AddMilliseconds(550)))
+     Check ([RoundWindow]::VisibleWindow($p.Id,$caption) -eq 0) "$mode 执行或取消后无残留浮窗"
+     if($want){
+       $sequence=@($samples | Select-Object -Unique)
+       Check ($handles.Count -gt 0 -and @($handles|Select-Object -Unique).Count -eq 1 -and $sequence.Count -ge $(if($cancelled){1}else{2}) -and $samples[0] -le 4 -and $samples[-1] -ge 1 -and ($sequence -join ',') -eq (($sequence|Sort-Object -Descending) -join ',')) "$mode 同一浮窗倒数，弹出期间焦点及主窗口状态不变"
+     }else{Check ($handles.Count -eq 0) "$mode 不出现息屏预提醒"}
+     if($mode -eq 'cancel'){Check ($cancelled -and $dismissed -and !$row.On -and !$fired) '暂停正在提醒的计划立即撤窗，到点不执行'}
+     else{Check ($fired -and $fired -ge $due -and $fired -lt $due.AddSeconds(1)) "$mode 仍在计划指定的秒执行"}
+   }
+   return
+ }
  if($WakeOnly){
    $pick=[System.Windows.Automation.SelectionItemPattern]::Pattern
    $tog=[System.Windows.Automation.TogglePattern]::Pattern

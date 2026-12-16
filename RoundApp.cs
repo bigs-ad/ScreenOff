@@ -58,6 +58,7 @@ internal sealed class RoundApp
     readonly Stopwatch elapsed = new Stopwatch();
     readonly JavaScriptSerializer json = new JavaScriptSerializer();
     readonly DispatcherTimer tick = new DispatcherTimer { Interval=TimeSpan.FromMilliseconds(200) };
+    readonly ScheduledOffToast offToast = new ScheduledOffToast();
     List<ScreenPlan> plans = new List<ScreenPlan>();
     string folder, file, editing, selected;
     DateTime date, previous;
@@ -87,10 +88,18 @@ internal sealed class RoundApp
 
     [STAThread] static void Main(string[] args) {
         bool test = args.Contains("--simulate"), first;
+        if(args.Length>0&&args[0]=="--watch"){RunMonitor.Watch(args,test);return;}
+        int attempt=0;
+        if(args.Length>=2&&args[0]=="--recover")Int32.TryParse(args[1],out attempt);
         using(var signal=new System.Threading.EventWaitHandle(false,System.Threading.EventResetMode.AutoReset,"Local\\ScreenOff.Restore."+test))
         using(var mutex=new System.Threading.Mutex(true,"Local\\ScreenOff.PlanWindow."+test,out first)) {
+            if(!first&&attempt>0)return;
             if(!first){signal.Set();foreach(var p in Process.GetProcesses().Where(p=>p.Id!=Process.GetCurrentProcess().Id && p.MainWindowTitle==(test?"息屏助手 · 测试":"息屏助手"))) {ShowWindow(p.MainWindowHandle,9);SetForegroundWindow(p.MainWindowHandle);break;}return;}
+            RunMonitor.Begin(test,!test||args.Contains("--test-monitor"),attempt,args.Contains("--maintenance"));
             var app=new Application(); var view=new RoundApp();view.Build(test);
+            if(attempt>0)view.win.WindowState=WindowState.Minimized;
+            app.SessionEnding+=(s,e)=>RunMonitor.SessionEnding(e.ReasonSessionEnding==ReasonSessionEnding.Logoff);
+            view.win.Closed+=delegate{RunMonitor.WindowClosed();};
             var wait=System.Threading.ThreadPool.RegisterWaitForSingleObject(signal,(s,t)=>app.Dispatcher.BeginInvoke(new Action(view.RestoreWindow)),null,-1,false);
             try{app.Run(view.win);}finally{wait.Unregister(null);}
         }
@@ -120,7 +129,7 @@ internal sealed class RoundApp
     }
     void HideToTray(){
         if(closing||!trayMode||win.WindowState!=WindowState.Minimized)return;
-        win.ShowInTaskbar=false;win.Hide();
+        win.ShowInTaskbar=false;win.Hide();RunMonitor.Log("最小化到托盘，继续运行");
     }
     void BuildTray(){
         trayMode=File.Exists(Path.Combine(folder,"minimize-to-tray.flag"));
@@ -133,7 +142,7 @@ internal sealed class RoundApp
         menu.Items.Add("打开主窗口",null,(s,e)=>RestoreWindow());
         menu.Items.Add("立即息屏",null,(s,e)=>ImmediateOff());
         menu.Items.Add(new System.Windows.Forms.ToolStripSeparator());
-        menu.Items.Add("退出",null,(s,e)=>win.Close());
+        menu.Items.Add("退出",null,(s,e)=>{RunMonitor.Log("用户从托盘退出");win.Close();});
         menu.Opening+=(s,e)=>{menu.BackColor=dark?System.Drawing.Color.FromArgb(40,45,48):System.Drawing.Color.WhiteSmoke;menu.ForeColor=dark?System.Drawing.Color.WhiteSmoke:System.Drawing.Color.Black;};
         tray.ContextMenuStrip=menu;tray.MouseClick+=(s,e)=>{if(e.Button==System.Windows.Forms.MouseButtons.Left)RestoreWindow();};
         win.StateChanged+=delegate{if(win.IsLoaded)HideToTray();};
@@ -246,9 +255,42 @@ internal sealed class RoundApp
         if(ignoreUntilRelease){ignoreUntilRelease=false;return;}
         waitingRelease=false;ImmediateOff();
     }
-    void ImmediateOff(){elapsed.Reset();EnableDuration(true);Sync();status.Text=Off();}
+    void ImmediateOff(){elapsed.Reset();EnableDuration(true);Sync();status.Text=Off();RunMonitor.Log("立即息屏："+status.Text);}
+    const string ReminderFile="scheduled-off-reminder.txt";
+    bool reminderEnabled=true;
+    int reminderSeconds=5;
+    void LoadReminderSettings(){
+        try{
+            int value;var path=Path.Combine(folder,ReminderFile);
+            if(!File.Exists(path)||!Int32.TryParse(File.ReadAllText(path),out value)||
+               value==0||value < -30||value>30)return;
+            reminderEnabled=value>0;reminderSeconds=Math.Abs(value);
+        }catch(IOException){}catch(UnauthorizedAccessException){}
+    }
+    void SaveReminderSettings(bool enabled,int seconds){
+        // A negative value keeps the selected lead time while reminders are disabled.
+        Directory.CreateDirectory(folder);var path=Path.Combine(folder,ReminderFile);
+        File.WriteAllText(path+".tmp",(enabled?seconds:-seconds).ToString());
+        if(File.Exists(path))File.Replace(path+".tmp",path,null);else File.Move(path+".tmp",path);
+        reminderEnabled=enabled;reminderSeconds=seconds;UpdateTimedStatus(DateTime.Now);
+    }
+    void ReminderSettings(StackPanel pane,TextBlock message){
+        var slider=SliderFor("息屏提醒提前秒数",30,reminderSeconds);
+        slider.Minimum=1;slider.IsEnabled=reminderEnabled;
+        SettingRow(pane,"定时息屏前提醒",reminderEnabled,on=>{
+            SaveReminderSettings(on,reminderSeconds);slider.IsEnabled=on;
+        },message);
+        var row=Row(pane,32,48,0,52);Put(row,0,Text("提前",13,"Mute"));Put(row,1,slider);
+        var value=Put(row,2,Text(reminderSeconds+" 秒",14,"Accent"));value.TextAlignment=TextAlignment.Right;
+        slider.ValueChanged+=delegate{
+            int seconds=(int)slider.Value;if(seconds==reminderSeconds)return;
+            try{SaveReminderSettings(reminderEnabled,seconds);message.Text="设置已保存";}
+            catch(Exception){slider.Value=reminderSeconds;message.Text="保存失败，设置未更改";}
+            value.Text=reminderSeconds+" 秒";
+        };
+    }
     void StartupDialog(){
-        var pane=Dialog("息屏助手设置");var message=Text("",12,"Mute");
+        var pane=Dialog("息屏助手设置");pane.Width=340;var message=Text("",12,"Mute");
         message.Height=36;message.TextWrapping=TextWrapping.Wrap;
         bool login=false,readable=true;
         try{login=LoginEnabled();}catch(Exception){readable=false;message.Text="无法读取当前用户启动项";}
@@ -256,6 +298,7 @@ internal sealed class RoundApp
         SettingRow(pane,"启动后最小化",File.Exists(Path.Combine(folder,"start-minimized.flag")),
             on=>SetFlag("start-minimized.flag",on),message);
         SettingRow(pane,"最小化到托盘",trayMode,on=>{SetFlag("minimize-to-tray.flag",on);trayMode=on;tray.Visible=on;},message);
+        ReminderSettings(pane,message);
         HotKeySettings(pane,message);pane.Children.Add(message);pane.Children.Add(Btn("完成",Dismiss));
     }
     CheckBox SettingRow(StackPanel pane,string title,bool initial,Action<bool> persist,TextBlock message){
@@ -291,8 +334,7 @@ internal sealed class RoundApp
         minScale=Math.Min(minScale,initialScale);
         win.MinWidth=baseW*minScale;win.MinHeight=baseH*minScale;
         win.Width=baseW*initialScale;win.Height=baseH*initialScale;
-        folder=Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),test?"ScreenOff.Simulation":"ScreenOff");
-        if(test && !String.IsNullOrEmpty(Environment.GetEnvironmentVariable("SCREENOFF_TEST_DIR")))folder=Environment.GetEnvironmentVariable("SCREENOFF_TEST_DIR");
+        folder=RunMonitor.Folder(test);
         file=Path.Combine(folder,"plans.json");bool night=true;try{night=File.ReadAllText(Path.Combine(folder,"theme.txt")).Trim()!="light";}catch(IOException){}catch(UnauthorizedAccessException){}
         Theme(night);main=(StackPanel)win.FindName("Main");root=(Grid)win.FindName("Root");workspace=(StackPanel)win.FindName("Workspace");
         workspace.RenderTransform=workspaceScale;
@@ -370,7 +412,9 @@ internal sealed class RoundApp
         }
         BuildTray();
         if(File.Exists(Path.Combine(folder,"start-minimized.flag")))win.WindowState=WindowState.Minimized;
-        Render();previous=DateTime.Now;tick.Tick+=delegate{PollIdle();Tick();UpdateForecast(DateTime.Now);};tick.Start();win.Closed+=delegate{tick.Stop();if(idleDirty)SaveIdle();};
+        LoadReminderSettings();
+        Render();previous=DateTime.Now;tick.Tick+=delegate{PollIdle();Tick();UpdateTimedStatus(DateTime.Now);};tick.Start();
+        win.Closed+=delegate{tick.Stop();offToast.Dispose();if(idleDirty)SaveIdle();};
         var grip=Text("◢",14,"Mute");grip.HorizontalAlignment=HorizontalAlignment.Right;grip.VerticalAlignment=VerticalAlignment.Bottom;grip.Cursor=Cursors.SizeNWSE;
         ((Grid)win.FindName("MainSurface")).Children.Add(grip);
         Name(grip,"等比缩放");
@@ -569,7 +613,10 @@ internal sealed class RoundApp
         if(!GetLastInputInfo(ref info)){sampled=false;if(active!=null)planRemaining.Text="—";return;}
         uint now=unchecked((uint)Environment.TickCount);
         uint threshold=(uint)seconds*1000U;
-        if(IdleDue(now,info.Time,threshold))Feedback("无操作息屏："+Off());
+        if(IdleDue(now,info.Time,threshold)){
+            string result=(manual?"手动无操作息屏：":"分时无操作息屏：")+Off();
+            RunMonitor.Log(result);Feedback(result);
+        }
         if(!idleFired)idlePrediction=time.AddMilliseconds(IdleRemaining(now,threshold));
         if(active!=null){
             uint left=IdleRemaining(now,threshold);
@@ -579,8 +626,13 @@ internal sealed class RoundApp
             planRemaining.Text=idleFired?"已触发":left>=(end-time).TotalMilliseconds?"本时段内不触发":Fmt((int)((left+999)/1000));
         }
     }
-    void UpdateForecast(DateTime now){
-        DateTime best=DateTime.MaxValue;string source="";
+    void UpdateReminder(DateTime now,DateTime due){
+        if(!closing&&reminderEnabled&&due!=DateTime.MaxValue&&due>now&&(due-now).TotalSeconds<=reminderSeconds)
+            offToast.Update(due,now,dark);
+        else offToast.Hide();
+    }
+    void UpdateTimedStatus(DateTime now){
+        DateTime best=DateTime.MaxValue,timedOff=DateTime.MaxValue;string source="";
         Action<DateTime,string> consider=(t,s)=>{if(t<best){best=t;source=s;}};
         bool manual=idleSwitch.IsChecked==true;
         if(plansEnabled){
@@ -588,8 +640,10 @@ internal sealed class RoundApp
                 if(!p.On||p.Wake||(manual&&p.IdleWindow))continue;
                 var next=p.Next(now);
                 if(next==DateTime.MaxValue)continue;
-                if(!p.IdleWindow)consider(next,"到点计划");
-                else if(p.IdleSeconds>0&&p.IdleSeconds<(p.EndSecond-p.Minute*60-p.Second+86400)%86400)
+                if(!p.IdleWindow){
+                    if(next<timedOff)timedOff=next;
+                    consider(next,"到点计划");
+                }else if(p.IdleSeconds>0&&p.IdleSeconds<(p.EndSecond-p.Minute*60-p.Second+86400)%86400)
                     consider(next.AddSeconds(p.IdleSeconds),"分时息屏");
             }
         }
@@ -597,6 +651,7 @@ internal sealed class RoundApp
         if(idlePrediction.HasValue)consider(idlePrediction.Value,manual?"手动无操作":"分时息屏");
         string display=best==DateTime.MaxValue?"暂无":(best.Date==now.Date?"":best.Date==now.Date.AddDays(1)?"明天 ":best.ToString("yyyy-MM-dd "))+best.ToString("HH:mm:ss")+" · "+source;
         if(forecast.Text!=display)forecast.Text=display;
+        UpdateReminder(now,timedOff);
     }
     uint IdleRemaining(uint now,uint threshold){
         uint elapsed=Math.Min(unchecked(now-armedAt),unchecked(now-lastInput));
@@ -741,7 +796,7 @@ internal sealed class RoundApp
         nextWake.Visibility=wakeAt==DateTime.MaxValue?Visibility.Collapsed:Visibility.Visible;
         if(wakeAt!=DateTime.MaxValue)nextWake.Text="下次亮屏 "+wakeAt.ToString(wakeAt.Date==t.Date?"HH:mm:ss":"yyyy-MM-dd HH:mm:ss");
         if(plans.Count==0){var empty=Text("暂无执行计划",14,"Mute");empty.HorizontalAlignment=HorizontalAlignment.Center;empty.Margin=new Thickness(0,34,0,0);rows.Children.Add(empty);}count.Text=plans.Count+" 条计划";drawerButton.Content="计划列表（"+plans.Count+"）";Actions();}
-    void Tick(){if(elapsed.IsRunning){int left=(int)Math.Ceiling(limit-elapsed.Elapsed.TotalSeconds);if(left<=0){elapsed.Reset();EnableDuration(true);Sync();status.Text=Off();}else duration.Text=Fmt(left);}
+    void Tick(){if(elapsed.IsRunning){int left=(int)Math.Ceiling(limit-elapsed.Elapsed.TotalSeconds);if(left<=0){elapsed.Reset();EnableDuration(true);Sync();status.Text=Off();RunMonitor.Log("倒计时息屏："+status.Text);}else duration.Text=Fmt(left);}
         var t=DateTime.Now;var prev=previous;previous=t;if(prev.Ticks/TimeSpan.TicksPerSecond==t.Ticks/TimeSpan.TicksPerSecond)return;
         bool refresh=prev.Minute!=t.Minute;
         if(plansEnabled&&t>=prev&&(t-prev).TotalSeconds<=3){
@@ -757,9 +812,11 @@ internal sealed class RoundApp
                     // If one dispatch spans several due seconds, only apply the final display state.
                     var last=due.Max(d=>d.At);
                     var actions=due.Where(d=>d.At==last).Select(d=>d.Plan.Wake).Distinct().ToArray();
+                    if(actions.Length==1&&!actions[0])offToast.Hide();
                     string result=actions.Length!=1?"亮屏与息屏计划冲突，已跳过":actions[0]?WakeDisplay():Off();
+                    RunMonitor.Log("到点计划 "+last.ToString("yyyy-MM-dd HH:mm:ss")+"，命中 "+due.Count+" 条："+result);
                     Feedback(last.ToString("HH:mm:ss")+"  "+result);
-                }
+                }else RunMonitor.Log("计划执行状态保存失败，未执行："+note.Text);
             }
         }
         if(refresh)Render();
