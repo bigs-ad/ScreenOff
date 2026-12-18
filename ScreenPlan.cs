@@ -11,6 +11,7 @@ public sealed class ScreenPlan
     public bool On { get; set; }
     public bool Wake { get; set; }
     public long LastDay { get; set; }
+    public long SkippedDay { get; set; }
     public bool IdleWindow { get; set; }
     public int EndSecond { get; set; }
     public int IdleSeconds { get; set; }
@@ -54,7 +55,7 @@ public sealed class ScreenPlan
             var peer = Mode == 0 ? other : this;
             var due = once.Next(now);
             if (due == DateTime.MaxValue) return false;
-            return due.Date.Ticks != peer.LastDay && peer.Matches(due.Ticks / TimeSpan.TicksPerDay);
+            return due.Date.Ticks != peer.LastDay && due.Date.Ticks != peer.SkippedDay && peer.Matches(due.Ticks / TimeSpan.TicksPerDay);
         }
         // Two recurring rules eventually coincide iff they share a weekday.
         int days = Mode == 1 ? 127 : Days;
@@ -68,7 +69,7 @@ public sealed class ScreenPlan
         for (int i = 0; i <= 7; i++) {
             DateTime day = Mode == 0 ? new DateTime(DateTicks) : after.Date.AddDays(i);
             DateTime due = day.AddMinutes(Minute).AddSeconds(Second);
-            if (due > after && day.Ticks != LastDay &&
+            if (due > after && day.Ticks != LastDay && day.Ticks != SkippedDay &&
                 (Mode != 2 || (Days & (1 << (int)day.DayOfWeek)) != 0)) return due;
             if (Mode == 0) break;
         }

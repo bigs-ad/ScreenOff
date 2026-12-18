@@ -44,4 +44,11 @@ Check-Pair $daily $once $false 'disabled plan'
 $once.On = $true
 $once.IdleWindow = $true
 Check-Pair $daily $once $false 'idle window is not a fixed-time action'
+$once.IdleWindow = $false
+$once.SkippedDay = $monday.Ticks
+if ($once.Next($now) -ne [datetime]::MaxValue) { throw 'Skipped one-off was rescheduled' }
+$weekly.SkippedDay = $monday.Ticks
+if ($weekly.Next($monday) -ne $monday.AddDays(7).AddHours(10).AddSeconds(5)) { throw 'Weekly skip affected next week' }
+$legacy.SkippedDay = $monday.Ticks
+if ($legacy.Next($monday) -ne $monday.AddDays(1).AddHours(10).AddSeconds(5)) { throw 'Daily skip affected tomorrow' }
 'Scheduled wake/off conflict and compatibility checks passed.'

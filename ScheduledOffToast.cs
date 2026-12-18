@@ -20,7 +20,8 @@ internal sealed class ScheduledOffToast : IDisposable
     [DllImport("user32.dll")]
     static extern bool SetWindowPos(IntPtr hwnd, IntPtr after, int x, int y, int w, int h, uint flags);
 
-    Window window;
+    Window window, actionWindow;
+    public Action<DateTime> SkipRequested;
     SoftUI.ContinuousBorder surface;
     TextBlock heading, countdown;
     System.Windows.Shapes.Path icon;
@@ -48,6 +49,7 @@ internal sealed class ScheduledOffToast : IDisposable
         SetFade(left, from);
         if (!window.IsVisible) window.Show();
         Place(screen);
+        if (!actionWindow.IsVisible) actionWindow.Show();
     }
 
     void CreateWindow()
@@ -73,7 +75,7 @@ internal sealed class ScheduledOffToast : IDisposable
             Padding = new Thickness(18,0,16,0), Child = body, IsHitTestVisible = false
         };
         window = new Window {
-            Title = "即将息屏提醒", Width = 270, Height = 78, FontFamily = new FontFamily("Microsoft YaHei UI"),
+            Title = "即将息屏提醒", Width = 368, Height = 78, FontFamily = new FontFamily("Microsoft YaHei UI"),
             WindowStyle = WindowStyle.None, AllowsTransparency = true, Background = Brushes.Transparent,
             ResizeMode = ResizeMode.NoResize, ShowActivated = false, ShowInTaskbar = false, Topmost = true,
             Focusable = false, WindowStartupLocation = WindowStartupLocation.Manual, Content = surface
@@ -83,6 +85,32 @@ internal sealed class ScheduledOffToast : IDisposable
             var hwnd = new WindowInteropHelper(window).Handle;
             int style = (GetStyle(hwnd, GwlExStyle) | ExTransparent | ExNoActivate | ExToolWindow) & ~ExAppWindow;
             SetStyle(hwnd, GwlExStyle, style);
+        };
+        // Keep the entire message click-through. Only the button has an interactive HWND.
+        var skip = new Button {
+            Content = "暂不息屏", Focusable = false, Margin = new Thickness(0), FontSize = 14,
+            Style = (Style)Application.Current.MainWindow.FindResource(typeof(Button))
+        };
+        skip.SetResourceReference(Control.BackgroundProperty,"Active");
+        skip.SetResourceReference(Control.ForegroundProperty,"ActiveInk");
+        skip.Click += delegate {
+            if (deadline.HasValue && SkipRequested != null) SkipRequested(deadline.Value);
+        };
+        actionWindow = new Window {
+            Title = "息屏提醒操作", Width = 98, Height = 38, FontFamily = window.FontFamily,
+            WindowStyle = WindowStyle.None, AllowsTransparency = true, Background = Brushes.Transparent,
+            ResizeMode = ResizeMode.NoResize, ShowActivated = false, ShowInTaskbar = false, Topmost = true,
+            Focusable = false, WindowStartupLocation = WindowStartupLocation.Manual, Content = skip
+        };
+        actionWindow.Resources.MergedDictionaries.Add(Application.Current.MainWindow.Resources);
+        skip.SetBinding(UIElement.OpacityProperty,new System.Windows.Data.Binding("Opacity"){Source=surface});
+        actionWindow.SourceInitialized += delegate {
+            var hwnd = new WindowInteropHelper(actionWindow).Handle;
+            SetStyle(hwnd,GwlExStyle,(GetStyle(hwnd,GwlExStyle)|ExNoActivate|ExToolWindow)&~ExAppWindow);
+            HwndSource.FromHwnd(hwnd).AddHook(delegate(IntPtr h,int msg,IntPtr w,IntPtr l,ref bool handled){
+                if(msg!=0x21)return IntPtr.Zero;
+                handled=true;return new IntPtr(3); // WM_MOUSEACTIVATE: MA_NOACTIVATE
+            });
         };
     }
 
@@ -110,6 +138,10 @@ internal sealed class ScheduledOffToast : IDisposable
             SetWindowPos(src.Handle, IntPtr.Zero, x, y, 0, 0, NoSize | NoZOrder | NoActivate);
             if (scale == src.CompositionTarget.TransformToDevice) break;
         }
+        if(actionWindow.Owner==null)actionWindow.Owner=window;
+        var point=window.PointToScreen(new Point(window.Width-actionWindow.Width-16,20));
+        var actionHandle=new WindowInteropHelper(actionWindow).EnsureHandle();
+        SetWindowPos(actionHandle,IntPtr.Zero,(int)Math.Round(point.X),(int)Math.Round(point.Y),0,0,NoSize|NoZOrder|NoActivate);
     }
 
     void SetFade(TimeSpan left, double from)
@@ -132,6 +164,7 @@ internal sealed class ScheduledOffToast : IDisposable
     {
         if (!deadline.HasValue) return;
         deadline = null; lastSeconds = -1;
+        actionWindow.Hide();
         window.Hide();
         surface.BeginAnimation(UIElement.OpacityProperty, null);
     }

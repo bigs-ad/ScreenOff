@@ -413,6 +413,7 @@ internal sealed class RoundApp
         BuildTray();
         if(File.Exists(Path.Combine(folder,"start-minimized.flag")))win.WindowState=WindowState.Minimized;
         LoadReminderSettings();
+        offToast.SkipRequested=SkipTimedOff;
         Render();previous=DateTime.Now;tick.Tick+=delegate{PollIdle();Tick();UpdateTimedStatus(DateTime.Now);};tick.Start();
         win.Closed+=delegate{tick.Stop();offToast.Dispose();if(idleDirty)SaveIdle();};
         var grip=Text("◢",14,"Mute");grip.HorizontalAlignment=HorizontalAlignment.Right;grip.VerticalAlignment=VerticalAlignment.Bottom;grip.Cursor=Cursors.SizeNWSE;
@@ -626,6 +627,26 @@ internal sealed class RoundApp
             planRemaining.Text=idleFired?"已触发":left>=(end-time).TotalMilliseconds?"本时段内不触发":Fmt((int)((left+999)/1000));
         }
     }
+    void SkipTimedOff(DateTime due){
+        var now=DateTime.Now;
+        if(!plansEnabled||!reminderEnabled||now>=due)return;
+        var next=json.Deserialize<List<ScreenPlan>>(json.Serialize(plans));
+        var matches=next.Where(p=>p.On&&!p.Wake&&!p.IdleWindow&&p.Next(now)==due).ToList();
+        if(matches.Count==0)return;
+        foreach(var p in matches){
+            p.SkippedDay=due.Date.Ticks;
+            if(p.Mode==0)p.On=false;
+        }
+        if(!Commit(next)){
+            // A failed disk write must not turn a confirmed skip into an unexpected screen-off.
+            plans=next;
+            Feedback("本次已跳过，未能保存，重启后可能失效");
+        }else Feedback("已跳过本次息屏 "+due.ToString("HH:mm:ss"));
+        RunMonitor.Log(note.Text+"，匹配 "+matches.Count+" 条");
+        offToast.Hide();
+        sampled=false;idleFired=false;
+        PollIdle();UpdateTimedStatus(DateTime.Now);Render();
+    }
     void UpdateReminder(DateTime now,DateTime due){
         if(!closing&&reminderEnabled&&due!=DateTime.MaxValue&&due>now&&(due-now).TotalSeconds<=reminderSeconds)
             offToast.Update(due,now,dark);
@@ -753,7 +774,7 @@ internal sealed class RoundApp
         Feedback("计划冲突："+Fmt(other.Minute*60+other.Second)+" 已有"+(other.Wake?"亮屏":"息屏")+"计划。");
         return true;
     }
-    void Save(){var old=plans.Find(x=>x.Id==editing);if(old!=null&&old.IdleWindow){WindowEditor(old);return;}var p=new ScreenPlan{Id=editing??Guid.NewGuid().ToString(),Mode=Mode,DateTicks=date.Ticks,Minute=(int)(sliders[3].Value*60+sliders[4].Value),Second=(int)sliders[5].Value,On=old==null||old.On||(old.Mode==0&&old.LastDay!=0)};
+    void Save(){var old=plans.Find(x=>x.Id==editing);if(old!=null&&old.IdleWindow){WindowEditor(old);return;}var p=new ScreenPlan{Id=editing??Guid.NewGuid().ToString(),Mode=Mode,DateTicks=date.Ticks,Minute=(int)(sliders[3].Value*60+sliders[4].Value),Second=(int)sliders[5].Value,On=old==null||old.On||(old.Mode==0&&(old.LastDay!=0||old.SkippedDay!=0))};
         p.Days=weekMask;p.Wake=pointActions[1].IsChecked==true;
         if(p.Mode==2&&p.Days==0){Feedback("请选择至少一个星期。");return;}if(p.Mode==0&&date.AddMinutes(p.Minute).AddSeconds(p.Second)<=DateTime.Now){Feedback("请选择未来的日期和时间。");return;}
         if(ConflictingAction(p,DateTime.Now))return;
@@ -784,7 +805,7 @@ internal sealed class RoundApp
             bool paused=!p.On||!plansEnabled;
             string[] cells=p.IdleWindow
                 ?new[]{time+"\n"+Fmt(p.EndSecond),rule+"\n空闲 "+Fmt(p.IdleSeconds),idleSwitch.IsChecked==true||!plansEnabled?"—":p.Active(t)?"时段内生效":nextTime,paused?"已暂停":idleSwitch.IsChecked==true?"让位中":p.Active(t)?"生效中":n==DateTime.MaxValue?"已过期":"待生效"}
-                :new[]{time,action+" · "+rule,nextTime,p.Mode==0&&p.LastDay!=0?"已执行":paused?"已暂停":n==DateTime.MaxValue?"已过期":"已启用"};
+                :new[]{time,action+" · "+rule,nextTime,p.Mode==0&&p.SkippedDay!=0?"已跳过":p.Mode==0&&p.LastDay!=0?"已执行":paused?"已暂停":n==DateTime.MaxValue?"已过期":"已启用"};
             var body=new Grid{Width=planWidths.Sum()};foreach(int w in planWidths)body.ColumnDefinitions.Add(new ColumnDefinition{Width=new GridLength(w)});
             for(int i=0;i<cells.Length;i++)Put(body,i,Text(cells[i],13));
             var b=new Button{Content=body,Tag=p.Id,Padding=new Thickness(3),Height=p.IdleWindow?52:32,HorizontalContentAlignment=HorizontalAlignment.Left};

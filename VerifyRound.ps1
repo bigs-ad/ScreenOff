@@ -1,9 +1,10 @@
-param([string]$Executable=(Join-Path $PSScriptRoot '息屏助手.exe'),[switch]$IdleWindowsOnly,[switch]$HotKeyOnly,[switch]$DrawerResizeOnly,[switch]$ForecastOnly,[switch]$WakeOnly,[switch]$ReminderOnly)
+param([string]$Executable=(Join-Path $PSScriptRoot '息屏助手.exe'),[switch]$IdleWindowsOnly,[switch]$HotKeyOnly,[switch]$DrawerResizeOnly,[switch]$ForecastOnly,[switch]$WakeOnly,[switch]$ReminderOnly,[switch]$SkipOnly)
 $ErrorActionPreference='Stop'
 Add-Type -AssemblyName UIAutomationClient,UIAutomationTypes,System.Drawing
 Add-Type @'
 using System;using System.Runtime.InteropServices;
 public class RoundWindow {
+ [DllImport("user32")] public static extern IntPtr WindowFromPoint(System.Drawing.Point point);
  [DllImport("user32")] public static extern void keybd_event(byte key,byte scan,uint flags,UIntPtr extra);
  [DllImport("user32")] public static extern bool RegisterHotKey(IntPtr window,int id,uint modifiers,uint key);
  [DllImport("user32")] public static extern bool UnregisterHotKey(IntPtr window,int id);
@@ -153,6 +154,48 @@ try{
    return
  }
  Launch
+ if($SkipOnly){
+   $due=(Get-Date).AddSeconds(10)
+   SetPlanTime $due
+   Click '添加计划'
+   Click '添加计划'
+   Click '最小化'
+   $main=$p.MainWindowHandle
+   do{
+     Start-Sleep -Milliseconds 100
+     $button=[RoundWindow]::VisibleWindow($p.Id,'息屏提醒操作')
+   }while(!$button.ToInt64() -and (Get-Date) -lt $due)
+   Check ($button -ne 0) '提醒操作窗口已显示'
+   Start-Sleep -Milliseconds 450
+   $toast=[RoundWindow]::VisibleWindow($p.Id,'即将息屏提醒')
+   $frame=[System.Windows.Automation.AutomationElement]::FromHandle($toast).Current.BoundingRectangle
+   $action=[System.Windows.Automation.AutomationElement]::FromHandle($button).Current.BoundingRectangle
+   Write-Output "提示 $frame 按钮 $action"
+   Check ($frame.Contains($action)) '按钮位于提醒框内'
+   $pt=[Drawing.Point]::new([int]($action.Left+$action.Width/2),[int]($action.Top+$action.Height/2))
+   $other=[Drawing.Point]::new([int]($frame.Left+50),$pt.Y)
+   Check ([RoundWindow]::WindowFromPoint($other) -ne $toast -and [RoundWindow]::WindowFromPoint($pt) -eq $button) '非按钮穿透，按钮可点击'
+   $pic=[Drawing.Bitmap]::new([int]$frame.Width,[int]$frame.Height)
+   $g=[Drawing.Graphics]::FromImage($pic)
+   $g.CopyFromScreen([int]$frame.X,[int]$frame.Y,0,0,$pic.Size)
+   $pic.Save((Join-Path $env:SCREENOFF_TEST_DIR 'skip.png'));$g.Dispose();$pic.Dispose()
+   Write-Output $env:SCREENOFF_TEST_DIR
+   $focus=[RoundWindow]::GetForegroundWindow()
+   # Hit testing is checked above. Invoke only the test control, without moving the user's mouse.
+   $hostElement=[System.Windows.Automation.AutomationElement]::FromHandle($button)
+   $condition=[System.Windows.Automation.PropertyCondition]::new([System.Windows.Automation.AutomationElement]::NameProperty,'暂不息屏')
+   $skip=$hostElement.FindFirst([System.Windows.Automation.TreeScope]::Descendants,$condition)
+   $skip.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke()
+   Start-Sleep -Milliseconds 400
+   Check ([RoundWindow]::GetForegroundWindow() -eq $focus -and [RoundWindow]::IsIconic($main)) '跳过不激活主窗口或抢焦点'
+   Check ([RoundWindow]::VisibleWindow($p.Id,'即将息屏提醒') -eq 0 -and [RoundWindow]::VisibleWindow($p.Id,'息屏提醒操作') -eq 0) '点击后立即撤窗'
+   CloseTest
+   Launch
+   while((Get-Date) -lt $due.AddSeconds(1)){Start-Sleep -Milliseconds 150}
+   $saved=@(ReadRows)
+   Check ($saved.Count -eq 2 -and @($saved | Where-Object {$_.On -and $_.SkippedDay -eq $due.Date.Ticks -and !$_.LastDay}).Count -eq 2) '同秒计划本次全部跳过，重启后不误触发，重复计划仍启用'
+   return
+ }
  if($ReminderOnly){
    $toggle=[System.Windows.Automation.TogglePattern]::Pattern
    $range=[System.Windows.Automation.RangeValuePattern]::Pattern
