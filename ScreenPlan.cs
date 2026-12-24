@@ -10,15 +10,34 @@ public sealed class ScreenPlan
     public int Days { get; set; }
     public bool On { get; set; }
     public bool Wake { get; set; }
+    public bool NotifyOnly { get; set; }
     public long LastDay { get; set; }
     public long SkippedDay { get; set; }
     public bool IdleWindow { get; set; }
     public int EndSecond { get; set; }
     public int IdleSeconds { get; set; }
 
-    int Start { get { return Minute * 60 + Second; } }
+    internal int Start { get { return Minute * 60 + Second; } }
     int Length { get { return (EndSecond - Start + 86400) % 86400; } }
-    bool Matches(long day) {
+    internal ScreenPlan Copy() { return (ScreenPlan)MemberwiseClone(); }
+    // A rule changed between two timer samples must not catch up an occurrence
+    // from before the change. Other rules still use the full sampling interval.
+    internal DateTime ArmedAt { get; set; }
+    internal DateTime NextForTick(DateTime previous, DateTime now) {
+        return Next(ArmedAt > previous && ArmedAt <= now ? ArmedAt : previous);
+    }
+    internal string WindowError(DateTime now) {
+        if (Length == 0) return "开始和结束时间不能相同。";
+        if (IdleSeconds <= 0 || IdleSeconds >= Length) return "无操作时长须大于零，且短于生效时段。";
+        if (Mode == 2 && Days == 0) return "请先选择该时段生效的星期。";
+        if (Mode == 0) {
+            var end = DateTicks + (Start + Length) * TimeSpan.TicksPerSecond;
+            if (end > DateTime.MaxValue.Ticks) return "时段结束日期超出范围。";
+            if (end <= now.Ticks) return "此时段已经结束，请选择未来的时段。";
+        }
+        return null;
+    }
+    internal bool Matches(long day) {
         if (Mode == 0) return day == DateTicks / TimeSpan.TicksPerDay;
         return Mode == 1 || (Days & (1 << (int)((day + 8) % 7))) != 0;
     }
@@ -47,7 +66,7 @@ public sealed class ScreenPlan
     }
 
     public bool IsOppositeConflict(ScreenPlan other, DateTime now) {
-        if (!On || !other.On || IdleWindow || other.IdleWindow || Wake == other.Wake ||
+        if (!On || !other.On || IdleWindow || other.IdleWindow || NotifyOnly || other.NotifyOnly || Wake == other.Wake ||
             Start != other.Start) return false;
 
         if (Mode == 0 || other.Mode == 0) {

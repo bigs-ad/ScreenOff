@@ -45,10 +45,28 @@ $once.On = $true
 $once.IdleWindow = $true
 Check-Pair $daily $once $false 'idle window is not a fixed-time action'
 $once.IdleWindow = $false
+$notice = New-Plan $false 1
+$notice.NotifyOnly = $true
+Check-Pair $daily $notice $false 'a notice does not block wake'
+Check-Pair $once $notice $false 'a notice does not block screen off'
 $once.SkippedDay = $monday.Ticks
 if ($once.Next($now) -ne [datetime]::MaxValue) { throw 'Skipped one-off was rescheduled' }
 $weekly.SkippedDay = $monday.Ticks
 if ($weekly.Next($monday) -ne $monday.AddDays(7).AddHours(10).AddSeconds(5)) { throw 'Weekly skip affected next week' }
 $legacy.SkippedDay = $monday.Ticks
 if ($legacy.Next($monday) -ne $monday.AddDays(1).AddHours(10).AddSeconds(5)) { throw 'Daily skip affected tomorrow' }
+
+# The internal activation time is not part of the saved plan. Test the precise
+# polling boundary without relying on how quickly a CLI process can start.
+$flags = [Reflection.BindingFlags]'Instance,NonPublic'
+$armed = [ScreenPlan].GetProperty('ArmedAt',$flags)
+$dispatch = [ScreenPlan].GetMethod('NextForTick',$flags)
+$due = $monday.AddHours(10).AddSeconds(5)
+$interval = @($due.AddMilliseconds(-90),$due.AddMilliseconds(110))
+$edited = New-Plan $false 1
+$armed.SetValue($edited,$due.AddMilliseconds(25))
+if ($dispatch.Invoke($edited,$interval) -ne $due.AddDays(1)) { throw 'New plan caught up an earlier occurrence' }
+if ($dispatch.Invoke($daily,$interval) -ne $due) { throw 'Existing plan lost its due occurrence' }
+$armed.SetValue($edited,$due.AddMilliseconds(-25))
+if ($dispatch.Invoke($edited,$interval) -ne $due) { throw 'Plan armed before due time failed to run' }
 'Scheduled wake/off conflict and compatibility checks passed.'

@@ -28,9 +28,35 @@ internal sealed class ScheduledOffToast : IDisposable
     DateTime? deadline;
     bool? darkTheme;
     bool disposed;
-    int lastSeconds = -1;
 
-    public void Update(DateTime due, DateTime now, bool dark)
+    [DllImport("user32")] static extern IntPtr GetForegroundWindow();
+    [DllImport("user32")] static extern IntPtr GetShellWindow();
+    [DllImport("user32")] static extern bool GetClientRect(IntPtr hwnd, out System.Drawing.Rectangle rect);
+    [DllImport("user32")] static extern bool ClientToScreen(IntPtr hwnd, ref System.Drawing.Point point);
+    [DllImport("user32", CharSet=CharSet.Unicode)]
+    static extern int GetClassName(IntPtr hwnd, System.Text.StringBuilder name, int max);
+
+    public static Forms.Screen ForegroundScreen(out bool full)
+    {
+        full = false;
+        var hwnd = GetForegroundWindow();
+        var name = new System.Text.StringBuilder(64);
+        if (hwnd == IntPtr.Zero || hwnd == GetShellWindow() ||
+            GetClassName(hwnd,name,name.Capacity)==0 || name.ToString()=="WorkerW" || name.ToString()=="Progman")
+            return Forms.Screen.FromPoint(Forms.Cursor.Position);
+        var screen = Forms.Screen.FromHandle(hwnd);
+        var origin = new System.Drawing.Point();
+        System.Drawing.Rectangle client;
+        // Client coordinates start at zero. A maximized window's frame is not game content.
+        if (GetClientRect(hwnd,out client) && ClientToScreen(hwnd,ref origin)) {
+            client.Location = origin;
+            full = client.Contains(screen.Bounds);
+        }
+        return screen;
+    }
+
+    string placedOn;
+    public void Update(DateTime due, DateTime now, bool dark, string shortcut, bool protect)
     {
         if (disposed) return;
         var left = due - now;
@@ -38,13 +64,16 @@ internal sealed class ScheduledOffToast : IDisposable
         if (window == null) CreateWindow();
         if (darkTheme != dark) Theme(dark);
         int seconds = (int)Math.Ceiling(left.TotalSeconds);
-        if (seconds != lastSeconds) {
-            countdown.Text = "还有 " + seconds + " 秒即将息屏";
-            lastSeconds = seconds;
+        bool full;
+        var screen = ForegroundScreen(out full);
+        heading.Text = shortcut;
+        if (protect && full) countdown.Text = "保持全屏将跳过本次";
+        else countdown.Text = "还有 " + seconds + " 秒即将息屏";
+        if (deadline == due) {
+            if (placedOn != screen.DeviceName) Place(screen);
+            return;
         }
-        if (deadline == due) return;
         deadline = due;
-        var screen = Forms.Screen.FromPoint(Forms.Cursor.Position);
         double from = window.IsVisible ? surface.Opacity : 0;
         SetFade(left, from);
         if (!window.IsVisible) window.Show();
@@ -52,7 +81,27 @@ internal sealed class ScheduledOffToast : IDisposable
         if (!actionWindow.IsVisible) actionWindow.Show();
     }
 
-    void CreateWindow()
+    public void Notify(DateTime at, bool dark)
+    {
+        if (disposed) return;
+        if (window == null) CreateWindow(true);
+        Theme(dark);
+        heading.Text = "定时提醒";
+        countdown.Text = "已到 " + at.ToString("HH:mm:ss");
+        var duration = TimeSpan.FromSeconds(5);
+        deadline = DateTime.Now + duration;
+        SetFade(duration, window.IsVisible ? surface.Opacity : 0);
+        if (!window.IsVisible) window.Show();
+        bool full;
+        Place(ForegroundScreen(out full));
+    }
+
+    public void Expire(DateTime now)
+    {
+        if (deadline.HasValue && now >= deadline.Value) Hide();
+    }
+
+    void CreateWindow(bool notice = false)
     {
         var body = new Grid();
         body.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(43) });
@@ -75,7 +124,7 @@ internal sealed class ScheduledOffToast : IDisposable
             Padding = new Thickness(18,0,16,0), Child = body, IsHitTestVisible = false
         };
         window = new Window {
-            Title = "即将息屏提醒", Width = 368, Height = 78, FontFamily = new FontFamily("Microsoft YaHei UI"),
+            Title = notice ? "定时提醒" : "即将息屏提醒", Width = notice ? 252 : 368, Height = 78, FontFamily = new FontFamily("Microsoft YaHei UI"),
             WindowStyle = WindowStyle.None, AllowsTransparency = true, Background = Brushes.Transparent,
             ResizeMode = ResizeMode.NoResize, ShowActivated = false, ShowInTaskbar = false, Topmost = true,
             Focusable = false, WindowStartupLocation = WindowStartupLocation.Manual, Content = surface
@@ -86,6 +135,10 @@ internal sealed class ScheduledOffToast : IDisposable
             int style = (GetStyle(hwnd, GwlExStyle) | ExTransparent | ExNoActivate | ExToolWindow) & ~ExAppWindow;
             SetStyle(hwnd, GwlExStyle, style);
         };
+        if (notice) {
+            icon.Data = Geometry.Parse("M12,2 A10,10 0 1 0 12,22 A10,10 0 1 0 12,2 M12,6 V12 L16,15");
+            return;
+        }
         // Keep the entire message click-through. Only the button has an interactive HWND.
         var skip = new Button {
             Content = "暂不息屏", Focusable = false, Margin = new Thickness(0), FontSize = 14,
@@ -128,16 +181,18 @@ internal sealed class ScheduledOffToast : IDisposable
 
     void Place(Forms.Screen screen)
     {
+        placedOn = screen.DeviceName;
         var area = screen.WorkingArea;
         var src = (HwndSource)PresentationSource.FromVisual(window);
         // Moving between different DPI monitors can change the window's device transform.
         for (int i = 0; i < 2; i++) {
             var scale = src.CompositionTarget.TransformToDevice;
             int x = Math.Max(area.Left, area.Right - (int)Math.Ceiling((window.Width + 16) * scale.M11));
-            int y = Math.Max(area.Top, area.Bottom - (int)Math.Ceiling((window.Height + 16) * scale.M22));
+            int y = Math.Max(area.Top, area.Bottom - (int)Math.Ceiling((window.Height + (actionWindow == null ? 106 : 16)) * scale.M22));
             SetWindowPos(src.Handle, IntPtr.Zero, x, y, 0, 0, NoSize | NoZOrder | NoActivate);
             if (scale == src.CompositionTarget.TransformToDevice) break;
         }
+        if(actionWindow==null)return;
         if(actionWindow.Owner==null)actionWindow.Owner=window;
         var point=window.PointToScreen(new Point(window.Width-actionWindow.Width-16,20));
         var actionHandle=new WindowInteropHelper(actionWindow).EnsureHandle();
@@ -163,8 +218,8 @@ internal sealed class ScheduledOffToast : IDisposable
     public void Hide()
     {
         if (!deadline.HasValue) return;
-        deadline = null; lastSeconds = -1;
-        actionWindow.Hide();
+        deadline = null;
+        if(actionWindow!=null)actionWindow.Hide();
         window.Hide();
         surface.BeginAnimation(UIElement.OpacityProperty, null);
     }

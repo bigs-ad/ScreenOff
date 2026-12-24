@@ -1,4 +1,4 @@
-param([string]$Executable=(Join-Path $PSScriptRoot '息屏助手.exe'),[switch]$IdleWindowsOnly,[switch]$HotKeyOnly,[switch]$DrawerResizeOnly,[switch]$ForecastOnly,[switch]$WakeOnly,[switch]$ReminderOnly,[switch]$SkipOnly)
+param([string]$Executable=(Join-Path $PSScriptRoot '息屏助手.exe'),[switch]$IdleWindowsOnly,[switch]$HotKeyOnly,[switch]$DrawerResizeOnly,[switch]$ForecastOnly,[switch]$WakeOnly,[switch]$ReminderOnly,[switch]$SkipOnly,[switch]$FullscreenOnly,[switch]$NoticeOnly,[switch]$TimelineOnly,[switch]$PlanIconsOnly)
 $ErrorActionPreference='Stop'
 Add-Type -AssemblyName UIAutomationClient,UIAutomationTypes,System.Drawing
 Add-Type @'
@@ -120,6 +120,159 @@ function CloseTest {if($p -and !$p.HasExited){$p.CloseMainWindow()|Out-Null;if(!
 function ReadRows {for($i=0;$i -lt 5;$i++){try{return ([IO.File]::ReadAllText($file) | ConvertFrom-Json)}catch [IO.IOException]{if($i -eq 4){throw};Start-Sleep -Milliseconds 100}}}
 function Snap($name,$root=$r,$windowHandle=$p.MainWindowHandle){[IO.Directory]::CreateDirectory($env:SCREENOFF_TEST_DIR)|Out-Null;$b=$root.Current.BoundingRectangle;$bmp=[Drawing.Bitmap]::new([int]$b.Width,[int]$b.Height);$g=[Drawing.Graphics]::FromImage($bmp);$dc=$g.GetHdc();try{[RoundWindow]::PrintWindow($windowHandle,$dc,2)|Out-Null}finally{$g.ReleaseHdc($dc)};$bmp.Save((Join-Path $env:SCREENOFF_TEST_DIR $name));$g.Dispose();$bmp.Dispose()}
 try{
+ if($TimelineOnly){
+   $null=New-Item -ItemType Directory $env:SCREENOFF_TEST_DIR
+   $today=(Get-Date).Date
+   function Entry($id,$minute,$type='off',$end=0,$mask=0) {
+     @{Id=$id;Mode=$(if($mask){2}else{1});Days=$mask;DateTicks=$today.Ticks;Minute=$minute;Second=0
+       On=$true;IdleWindow=$type -eq 'range';EndSecond=$end;IdleSeconds=120;Wake=$type -eq 'wake';NotifyOnly=$type -eq 'notice'}
+   }
+   $data=@(
+     Entry 'morning' 0 range 30600
+     Entry 'a' 559
+     Entry 'b' 720
+     Entry 'n1' 720 notice
+     Entry 'lunch' 720 range 48600
+     Entry 'n2' 725 notice
+     Entry 'w1' 800 wake
+     Entry 'n3' 990 notice
+     Entry 'c' 1080
+     Entry 'weekday' 1080 range 70200 62
+     Entry 'saturday' 1080 range 75600 64
+     Entry 'w2' 1173 wake
+     Entry 'd' 1260
+     Entry 'night' 1260 range 86399
+   )
+   $data[7].Mode=0
+   $data[8].Second=15
+   $data[11].On=$false
+   [IO.File]::WriteAllText($file,(ConvertTo-Json -InputObject $data))
+   $original=(Get-FileHash $file).Hash
+   function PlanNames {
+     (El '计划滚动列表').FindAll([System.Windows.Automation.TreeScope]::Descendants,[System.Windows.Automation.Condition]::TrueCondition) |
+       ForEach-Object {$_.Current.Name} | Where-Object {$_ -match '^计划 \d\d:'}
+   }
+   Write-Output $env:SCREENOFF_TEST_DIR
+   Launch
+   Click '计划列表'
+   Start-Sleep -Milliseconds 450
+   Check (@(PlanNames).Count -eq 14) '默认全部计划，暂停和非当天记录保留'
+   Snap 'timeline-default.png'
+   Click '按时间排序'
+   Snap 'timeline-time.png'
+   Check ((El '时间轴 息屏 12:00:00') -and (El '时间轴 仅提醒 12:00:00 等 2 条') -and (El '时间轴 分时息屏 12:00:00 至 13:30:00')) '同一时刻分行、相近的提醒合并'
+   Click '时间轴后一天'
+   Check (!(El '时间轴 仅提醒 16:30:00') -and @(PlanNames).Count -eq 14) '日期切换只影响时间轴'
+   Click '时间轴前一天'
+   Check ([bool](El '时间轴 仅提醒 16:30:00')) '返回今天显示一次性计划'
+   Click '时间轴前一天'
+   Click '时间轴回到今天'
+   Click '时间轴 仅提醒 12:00:00 等 2 条'
+   Check (@(PlanNames).Count -eq 2 -and !(El '删除').Current.IsEnabled) '聚合图标只显示相关记录，未误选'
+   Click '计划 12:05:00 每天 仅提醒'
+   Snap 'timeline-cluster.png'
+   Click '筛选仅提醒'
+   Check (@(PlanNames).Count -eq 3 -and !(El '编辑').Current.IsEnabled) '切换到全部同类型，清理旧选择'
+   Click '时间轴 仅提醒 12:00:00 等 2 条'
+   Click '显示全部计划'
+   Click '筛选亮屏'
+   Check (@(PlanNames).Count -eq 2 -and (El '计划 19:33:00 每天 亮屏')) '暂停计划仍可按类型找到'
+   Click '筛选亮屏'
+   Check (@(PlanNames).Count -eq 14) '再次点击取消筛选'
+   Click '时间轴 息屏 21:00:00'
+   Check ((El '编辑').Current.IsEnabled -and !(El '计划 21:00:00 每天').Current.IsOffscreen) '图标定位并自动滚动'
+   Click '时间轴 分时息屏 12:00:00 至 13:30:00'
+   Click '编辑'
+   Check ([bool](El '设置时段')) '横条直接选中对应分时记录'
+   Click '取消编辑'
+   Click '筛选仅提醒'
+   Click '计划 12:00:00 每天 仅提醒'
+   Act '深色模式' ([System.Windows.Automation.TogglePattern]::Pattern) 'Toggle'
+   Snap 'timeline-light.png'
+   Check ((Get-FileHash $file).Hash -eq $original) '筛选、日期、排序及定位不修改计划文件'
+   Click '暂停'
+   Check (!(@(ReadRows | Where-Object Id -eq n1)[0].On) -and @(PlanNames).Count -eq 3) '暂停只作用于所选提醒'
+   Click '启用'
+   Click '编辑'
+   SelectOption '计划动作：息屏'
+   Click '保存修改'
+   Check (@(PlanNames).Count -eq 14 -and (El '删除').Current.IsEnabled) '编辑改类型后新记录可见'
+   Click '删除'
+   Click '确认删除'
+   Check (@(ReadRows).Count -eq 13 -and !(ReadRows | Where-Object Id -eq n1)) '删除目标正确'
+   Click '筛选分时息屏'
+   Check (@(PlanNames).Count -eq 5) '分时筛选包含非当天计划'
+   $scroll=(El '计划滚动列表').GetCurrentPattern([System.Windows.Automation.ScrollPattern]::Pattern)
+   Check (!$scroll.Current.VerticallyScrollable) '五条分时计划可完整显示，不出现多余滚动条'
+   Snap 'timeline-filtered.png'
+   SetPlanTime $today.AddHours(10)
+   SelectOption '计划动作：亮屏'
+   Click '添加计划'
+   Check (@(PlanNames).Count -eq 14 -and (El '计划 10:00:00 每天 亮屏')) '筛选中添加其他类型自动显示新增记录'
+   Click '收起计划列表'
+   WaitFold
+   [RoundWindow]::SetWindowPos($p.MainWindowHandle,0,0,0,490,438,6)|Out-Null
+   Start-Sleep -Milliseconds 250
+   Click '计划列表'
+   Start-Sleep -Milliseconds 350
+   Snap 'timeline-small.png'
+   Click '时间轴 亮屏 10:00:00'
+   Check ((El '编辑').Current.IsEnabled) '最小比例下时间轴可操作'
+   CloseTest
+
+   $yesterday=$today.AddDays(-1)
+   $tail=Entry 'previous-day' 1380 range 1800 (1 -shl [int]$yesterday.DayOfWeek)
+   $data=@(
+     $tail
+     Entry 'at-start' 0
+     Entry 'at-end' 1439
+     Entry 'short' 810 range 48900
+     Entry 'near1' 1020 range 61500
+     Entry 'near2' 1025 range 61800
+     Entry 'max-delay' 90 range 45000 111
+     foreach($i in 1..12){Entry "close$i" (480+$i) notice}
+   )
+   $data[2].Second=59
+   $data[6].IdleSeconds=39099
+   [IO.File]::WriteAllText($file,(ConvertTo-Json -InputObject $data))
+   Launch
+   Click '计划列表'
+   Start-Sleep -Milliseconds 400
+   Click '按时间排序'
+   Snap 'timeline-edges.png'
+   Check ((El '时间轴 分时息屏 00:00:00 至 00:30:00') -and !(El '时间轴 分时息屏 23:00:00 至 24:00:00')) '跨午夜只取昨天计划延伸到今天的部分'
+   Click '时间轴前一天'
+   Check ((El '时间轴 分时息屏 23:00:00 至 24:00:00') -and !(El '时间轴 分时息屏 00:00:00 至 00:30:00')) '按起始星期绘制前一天时段'
+   Click '时间轴回到今天'
+   Click '时间轴 息屏 23:59:59'
+   Click '编辑'
+   function SelectedTime {
+     $range=[System.Windows.Automation.RangeValuePattern]::Pattern
+     (($('计划小时','计划分钟','计划秒') | ForEach-Object {(El $_).GetCurrentPattern($range).Current.Value.ToString('00')}) -join ':')
+   }
+   Snap 'timeline-last.png'
+   Check ((SelectedTime) -eq '23:59:59') "末端图标可以准确选中 $(SelectedTime)"
+   Click '取消编辑'
+   Click '时间轴 息屏 00:00:00'
+   Click '编辑'
+   Snap 'timeline-first.png'
+   Check ((SelectedTime) -eq '00:00:00') "起点图标可以准确选中 $(SelectedTime)"
+   Click '取消编辑'
+   Click '筛选亮屏'
+   Check ((El '暂无亮屏计划') -and !(El '删除').Current.IsEnabled) '空筛选可恢复且不会误删'
+   Click '显示全部计划'
+   Check (@(PlanNames).Count -eq 19) '恢复全部后计划齐全'
+   Click '时间轴 仅提醒 08:01:00 等 12 条'
+   Check (@(PlanNames).Count -eq 12) '密集计划聚合后无丢失'
+   Click '时间轴 分时息屏 17:00:00 至 17:10:00 等 2 条'
+   Check (@(PlanNames).Count -eq 2) '相邻短时段可分别查找'
+   $short='时间轴 分时息屏 13:30:00 至 13:35:00'
+   Check ((El $short).Current.BoundingRectangle.Width -ge 24) '短时段命中范围扩展'
+   Click $short
+   Click '编辑'
+   Check ([bool](El '设置时段')) '单个短横条可点击'
+   return
+ }
  if($ForecastOnly){
    $null=New-Item -ItemType Directory $env:SCREENOFF_TEST_DIR
    $day=(Get-Date).Date.AddDays(1)
@@ -154,6 +307,109 @@ try{
    return
  }
  Launch
+ if($PlanIconsOnly){
+   Write-Output $env:SCREENOFF_TEST_DIR
+   $options=@('计划动作：息屏','计划动作：亮屏','计划动作：仅提醒')
+   $pick=[System.Windows.Automation.SelectionItemPattern]::Pattern
+   function ActionBounds {
+     foreach($name in ($options+@('分时息屏','立即息屏'))){
+       $element=El $name
+       if(!$element.Current.IsEnabled -or !$r.Current.BoundingRectangle.Contains($element.Current.BoundingRectangle)){throw "按钮不可用或越界：$name"}
+       $element.Current.BoundingRectangle.ToString()
+     }
+   }
+   foreach($theme in 'dark','light'){
+     if($theme -eq 'light'){
+       Act '深色模式' ([System.Windows.Automation.TogglePattern]::Pattern) 'Toggle'
+       [RoundWindow]::SetWindowPos($p.MainWindowHandle,0,0,0,490,438,6)|Out-Null
+       Start-Sleep -Milliseconds 250
+     }
+     $bounds=(ActionBounds) -join ';'
+     for($i=0;$i -lt $options.Count;$i++){
+       SelectOption $options[$i]
+       $selected=@($options | Where-Object {(El $_).GetCurrentPattern($pick).Current.IsSelected})
+       Check ($selected.Count -eq 1 -and $selected[0] -eq $options[$i] -and ((ActionBounds) -join ';') -eq $bounds) "$theme $($options[$i]) 单选正确，五个按钮布局稳定"
+       Snap "icons-$theme-$i.png"
+     }
+   }
+   Click '分时息屏'
+   Check ((El '添加分时息屏计划') -and !(El '保存时段').Current.IsEnabled) '分时入口打开正确的编辑器'
+   Click '取消'
+   Click '立即息屏'
+   Check ([RoundWindow]::IsIconic($p.MainWindowHandle) -and (El '测试：已触发息屏') -and !(Test-Path $file)) '立即息屏仅触发模拟请求并最小化，不变更计划'
+   return
+ }
+ if($NoticeOnly){
+   $due=(Get-Date).AddSeconds(9)
+   SetPlanTime $due
+   SelectOption '计划动作：仅提醒'
+   Click '添加计划'
+   Start-Sleep -Milliseconds 400
+   $label='计划 '+$due.ToString('HH:mm:ss')+' 每天 仅提醒'
+   Check ((ReadRows).NotifyOnly -and (El $label)) '抽屉显示仅提醒'
+   Click '编辑'
+   Check ((El '计划动作：仅提醒').GetCurrentPattern([System.Windows.Automation.SelectionItemPattern]::Pattern).Current.IsSelected) '编辑保持仅提醒'
+   Snap 'notice-edit.png'
+   Write-Output $env:SCREENOFF_TEST_DIR
+   Click '保存修改'
+   CloseTest
+   Launch
+   $fc=[System.Windows.Automation.PropertyCondition]::new([System.Windows.Automation.AutomationElement]::AutomationIdProperty,'NextScreenOff')
+   Check ($r.FindFirst([System.Windows.Automation.TreeScope]::Descendants,$fc).Current.Name -eq '暂无') '重启后不计入预计息屏'
+   Click '最小化'
+   $early=$false
+   do {
+     Start-Sleep -Milliseconds 150
+     if([RoundWindow]::VisibleWindow($p.Id,'即将息屏提醒') -ne 0){$early=$true}
+     $h=[RoundWindow]::VisibleWindow($p.Id,'定时提醒')
+   }while($h -eq 0 -and (Get-Date) -lt $due.AddSeconds(2))
+   Check (!$early -and $h -ne 0 -and [RoundWindow]::VisibleWindow($p.Id,'息屏提醒操作') -eq 0) '到点只弹提醒，无息屏倒数或操作按钮'
+   Start-Sleep -Milliseconds 500
+   Snap 'notice.png' ([System.Windows.Automation.AutomationElement]::FromHandle($h)) $h
+   Check ((ReadRows).LastDay -eq $due.Date.Ticks -and (ReadRows).On) '记录本次并保留每天重复'
+   Start-Sleep -Seconds 5
+   $log=Get-Content (Join-Path $env:SCREENOFF_TEST_DIR 'runtime.log') -Raw
+   Check ($log -match '仅提醒' -and $log -notmatch '到点计划' -and [RoundWindow]::VisibleWindow($p.Id,'定时提醒') -eq 0) '自动淡出且没有执行屏幕动作'
+   return
+ }
+ if($FullscreenOnly){
+   Add-Type -AssemblyName System.Windows.Forms
+   $toggle=[System.Windows.Automation.TogglePattern]::Pattern
+   Click '设置'
+   Act '提醒音开关' $toggle 'Toggle'
+   Act '全屏时跳过到点息屏开关' $toggle 'Toggle'
+   Snap 'settings.png'
+   Write-Output $env:SCREENOFF_TEST_DIR
+   Click '完成'
+   CloseTest
+   Launch
+   Click '设置'
+   Check ((El '提醒音开关').GetCurrentPattern($toggle).Current.ToggleState -eq 'Off' -and (El '全屏时跳过到点息屏开关').GetCurrentPattern($toggle).Current.ToggleState -eq 'On') '重启保留声音和全屏保护设置'
+   Click '完成'
+   $due=(Get-Date).AddSeconds(7)
+   SetPlanTime $due
+   Click '添加计划'
+   SetPlanTime $due.AddSeconds(7)
+   Click '添加计划'
+   Start-Sleep -Milliseconds 450
+   $main=$p.MainWindowHandle
+   [RoundWindow]::SetForegroundWindow($main)|Out-Null
+   while((Get-Date) -lt $due.AddSeconds(-3)){Start-Sleep -Milliseconds 100}
+   $h=[RoundWindow]::VisibleWindow($p.Id,'即将息屏提醒')
+   $root=[System.Windows.Automation.AutomationElement]::FromHandle($h)
+   $labels=$root.FindAll([System.Windows.Automation.TreeScope]::Descendants,[System.Windows.Automation.Condition]::TrueCondition) | ForEach-Object {$_.Current.Name}
+   Check ($labels -contains '暂不息屏 · Ctrl + Shift + F8' -and [RoundWindow]::GetForegroundWindow() -eq $main) '快捷键注册且未抢焦点'
+   [Windows.Forms.SendKeys]::SendWait('^+{F8}')
+   Start-Sleep -Milliseconds 500
+   Check (@(ReadRows | Where-Object SkippedDay).Count -eq 1) '快捷键只跳过本次'
+   Check ([RoundWindow]::RegisterHotKey([IntPtr]::Zero,99,6,119)) '跳过后立即释放快捷键'
+   [RoundWindow]::UnregisterHotKey([IntPtr]::Zero,99)|Out-Null
+   $bounds=[Windows.Forms.Screen]::FromHandle($main).Bounds
+   [RoundWindow]::SetWindowPos($main,0,$bounds.X,$bounds.Y,$bounds.Width,$bounds.Height,0)|Out-Null
+   while((Get-Date) -lt $due.AddSeconds(8)){Start-Sleep -Milliseconds 100}
+   Check (@(ReadRows | Where-Object {$_.On -and $_.SkippedDay -and !$_.LastDay}).Count -eq 2) '前台无边框全屏自动跳过，重复计划仍启用'
+   return
+ }
  if($SkipOnly){
    $due=(Get-Date).AddSeconds(10)
    SetPlanTime $due
