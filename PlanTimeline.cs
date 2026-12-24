@@ -12,6 +12,8 @@ internal sealed class PlanMark
     public readonly PlanKind Kind;
     public readonly List<ScreenPlan> Plans = new List<ScreenPlan>();
     public readonly int Start;
+    // The midnight fragment of an overnight window belongs to yesterday's occurrence.
+    public string CarryId { get; private set; }
     public int End { get; private set; }
     public double Center { get { return (Start + End) / 2.0; } }
 
@@ -38,7 +40,7 @@ internal sealed class PlanMark
                 if (p.IdleWindow) {
                     bool overnight = p.EndSecond < p.Start;
                     if (overnight && p.EndSecond > 0 && p.Matches(day - 1))
-                        marks.Add(new PlanMark(p, 0, p.EndSecond));
+                        marks.Add(new PlanMark(p, 0, p.EndSecond) { CarryId = p.Id });
                     if (p.Matches(day))
                         marks.Add(new PlanMark(p, p.Start, overnight ? DaySeconds : p.EndSecond));
                 } else if (p.Matches(day)) {

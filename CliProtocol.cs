@@ -43,8 +43,9 @@ internal sealed class CliRequest
             case "status":allowed="";break;
             case "plans list":allowed="type at on";break;
             case "plans get":allowed="id";break;
-            case "plans add":allowed="type at repeat date days end idle-seconds";Write=true;break;
-            case "plans update":allowed="id type at repeat date days end idle-seconds";Write=true;break;
+            case "plans add":allowed="type at repeat date days end idle-seconds message";Write=true;break;
+            case "plans update":allowed="id type at repeat date days end idle-seconds message";Write=true;break;
+            case "plans skip":case "plans unskip":allowed="id date";Write=true;break;
             case "plans pause":case "plans resume":case "plans delete":allowed="id";Write=true;break;
             case "schedule on":case "schedule off":case "idle off":case "countdown cancel":case "off":
                 allowed="";Write=true;break;
@@ -58,7 +59,8 @@ internal sealed class CliRequest
             string arg=args[i++];
             if(arg=="--apply"&&Write&&!Apply){Apply=true;continue;}
             if(!arg.StartsWith("--")||!keys.Remove(arg.Substring(2)))throw new CliError("参数未知、重复或不适用于此命令："+arg);
-            if(i>=args.Length||String.IsNullOrWhiteSpace(args[i])||args[i].StartsWith("--"))
+            if(i>=args.Length||args[i]==null||args[i].StartsWith("--")||
+                (arg!="--message"&&String.IsNullOrWhiteSpace(args[i])))
                 throw new CliError("参数缺少值："+arg);
             options.Add(arg.Substring(2),args[i++]);
         }

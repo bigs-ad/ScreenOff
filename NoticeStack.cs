@@ -16,10 +16,17 @@ internal sealed partial class RoundApp
         const double CardWidth = 368, CardHeight = 78, Gap = 12, Step = CardHeight + Gap;
         // The bottom slot belongs to the separate, time-critical "暂不息屏" button.
         const double Bottom = 16 + Step;
-        sealed class Notice
+        internal sealed class Notice
         {
-            public DateTime At;
+            public readonly DateTime At;
+            public readonly string Message;
             public Border Card;
+
+            public Notice(DateTime at, string message)
+            {
+                At = at;
+                Message = message;
+            }
         }
 
         readonly List<Notice> pending = new List<Notice>();
@@ -57,14 +64,14 @@ internal sealed partial class RoundApp
             };
         }
 
-        public void Push(ICollection<DateTime> times)
+        public void Push(ICollection<Notice> batch)
         {
-            if (disposed || times.Count == 0) return;
-            foreach (var time in times) pending.Add(new Notice { At = time });
+            if (disposed || batch.Count == 0) return;
+            pending.AddRange(batch);
             if (window == null) CreateWindow();
             if (!window.IsVisible) window.Show();
             bool full;
-            Place(ScheduledOffToast.ForegroundScreen(out full), times.Count);
+            Place(ScheduledOffToast.ForegroundScreen(out full), batch.Count);
         }
 
         void Place(Forms.Screen screen, int added)
@@ -88,7 +95,7 @@ internal sealed partial class RoundApp
             Render(SystemParameters.ClientAreaAnimation, added);
         }
 
-        // Only materialize the visible rows. A long unattended queue keeps timestamps, not windows.
+        // Offscreen rows retain their time and message, not live controls.
         void Render(bool animate, int added)
         {
             int first = (int)Math.Round(bar.Value);
@@ -129,12 +136,20 @@ internal sealed partial class RoundApp
             var row = Row(body, CardHeight - 2, 43, 0, 98);
             var bell = Put(row, 0, Glyph(icons[(int)PlanKind.Notice], 24, "NoticeColor"));
             bell.HorizontalAlignment = HorizontalAlignment.Left;
-            var copy = Put(row, 1, new StackPanel { VerticalAlignment = VerticalAlignment.Center });
-            copy.Children.Add(Text("定时提醒 · " + item.At.ToString("M月d日"), 13, "Mute"));
-            var time = Text("已到 " + item.At.ToString("HH:mm:ss"), 18);
-            time.FontWeight = FontWeights.SemiBold;
-            time.Margin = new Thickness(0, 2, 0, 0);
-            copy.Children.Add(time);
+            var copy = Put(row, 1, new StackPanel { VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0,0,8,0) });
+            bool custom = !String.IsNullOrWhiteSpace(item.Message);
+            copy.Children.Add(Text(custom ? item.At.ToString("M月d日 · HH:mm:ss") : "定时提醒 · " + item.At.ToString("M月d日"), 13, "Mute"));
+            var headline = Text(custom ? item.Message : "已到 " + item.At.ToString("HH:mm:ss"), custom ? 16 : 18);
+            headline.FontWeight = FontWeights.SemiBold;
+            headline.Margin = new Thickness(0, 2, 0, 0);
+            if (custom) {
+                headline.TextWrapping = TextWrapping.Wrap;
+                headline.LineStackingStrategy = LineStackingStrategy.BlockLineHeight;
+                headline.LineHeight = 21;
+                headline.MaxHeight = 2 * headline.LineHeight;
+                MessageTip(copy, item.Message);
+            }
+            copy.Children.Add(headline);
             var ack = Put(row, 2, Btn("知道了", () => Acknowledge(item)));
             ack.Height = 38;
             ack.FontSize = 14;
@@ -142,7 +157,7 @@ internal sealed partial class RoundApp
             ack.Focusable = false;
             ack.SetResourceReference(Control.BackgroundProperty, "Active");
             ack.SetResourceReference(Control.ForegroundProperty, "ActiveInk");
-            AutomationProperties.SetHelpText(ack, "确认 " + item.At.ToString("MM-dd HH:mm:ss") + " 的提醒");
+            AutomationProperties.SetHelpText(ack, "确认 " + item.At.ToString("MM-dd HH:mm:ss") + " 的提醒" + (custom ? "：" + item.Message : ""));
             var card = Shell(body, 18, "Panel");
             card.Width = CardWidth;
             card.Height = CardHeight;

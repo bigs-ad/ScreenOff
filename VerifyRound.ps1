@@ -356,10 +356,12 @@ try{
    return
  }
  if($NoticeOnly){
-   $due=(Get-Date).AddSeconds(11)
+   $due=(Get-Date).AddSeconds(14)
    SetPlanTime $due
    SelectOption '计划动作：仅提醒'
    Click '添加计划'
+   Check ([bool](El '提醒内容') -and (El '保存提醒').Current.IsEnabled) '提醒内容选填'
+   Click '保存提醒'
    Start-Sleep -Milliseconds 400
    $label='计划 '+$due.ToString('HH:mm:ss')+' 每天 仅提醒'
    Check ((ReadRows).NotifyOnly -and (El $label)) '抽屉显示仅提醒'
@@ -368,10 +370,12 @@ try{
    Snap 'notice-edit.png'
    Write-Output $env:SCREENOFF_TEST_DIR
    Click '保存修改'
+   Click '保存提醒'
    foreach($delay in 7,9){
      SetPlanTime $due.AddSeconds($delay)
      SelectOption '计划动作：仅提醒'
      Click '添加计划'
+     Click '保存提醒'
    }
    CloseTest
    Launch
@@ -435,6 +439,7 @@ try{
    SetPlanTime $again
    SelectOption '计划动作：仅提醒'
    Click '添加计划'
+   Click '保存提醒'
    SetPlanTime $again.AddSeconds(4)
    SelectOption '计划动作：息屏'
    Click '添加计划'

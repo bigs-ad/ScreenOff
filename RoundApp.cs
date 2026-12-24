@@ -828,6 +828,7 @@ internal sealed partial class RoundApp
             int a=from(),b=to(),n=idle();
             var p=new ScreenPlan{Id=old==null?Guid.NewGuid().ToString():old.Id,IdleWindow=true,On=old==null||old.On,
                 Mode=Mode,Days=weekMask,DateTicks=date.Ticks,Minute=a/60,Second=a%60,EndSecond=b,IdleSeconds=n};
+            p.KeepMatchingSkips(old);
             string error=p.WindowError(DateTime.Now);
             if(error!=null){msg.Text=error;return;}
             var conflict=plans.Find(x=>x.Id!=p.Id&&p.Overlaps(x));
@@ -850,13 +851,102 @@ internal sealed partial class RoundApp
         Feedback("计划冲突："+Fmt(other.Minute*60+other.Second)+" 已有"+(other.Wake?"亮屏":"息屏")+"计划。");
         return true;
     }
-    void Save(){var old=plans.Find(x=>x.Id==editing);if(old!=null&&old.IdleWindow){WindowEditor(old);return;}var p=new ScreenPlan{Id=editing??Guid.NewGuid().ToString(),Mode=Mode,DateTicks=date.Ticks,Minute=(int)(sliders[3].Value*60+sliders[4].Value),Second=(int)sliders[5].Value,On=old==null||old.On||(old.Mode==0&&(old.LastDay!=0||old.SkippedDay!=0))};
-        p.Days=weekMask;p.Wake=pointActions[1].IsChecked==true;
-        p.NotifyOnly=pointActions[2].IsChecked==true;
-        p.ArmedAt=DateTime.Now;
-        if(p.Mode==2&&p.Days==0){Feedback("请选择至少一个星期。");return;}if(p.Mode==0&&date.AddMinutes(p.Minute).AddSeconds(p.Second)<=p.ArmedAt){Feedback("请选择未来的日期和时间。");return;}
-        if(ConflictingAction(p,p.ArmedAt))return;
-        var next=plans.Where(x=>x.Id!=p.Id).ToList();next.Add(p);if(Commit(next)){ShowSavedPlan(p);Feedback(old==null?"计划已添加":"计划已更新");if(old==null)OpenDrawer();else if(DrawerOpen&&!drawerClosing)RevealSelected();}}
+    void Save(){
+        var old=plans.Find(x=>x.Id==editing);
+        if(old!=null&&old.IdleWindow){WindowEditor(old);return;}
+        var p=new ScreenPlan{
+            Id=editing??Guid.NewGuid().ToString(),Mode=Mode,DateTicks=date.Ticks,Days=weekMask,
+            Minute=(int)(sliders[3].Value*60+sliders[4].Value),Second=(int)sliders[5].Value,
+            On=old==null||old.On||(old.Mode==0&&(old.LastDay!=0||old.SkippedDay!=0)),
+            Wake=pointActions[1].IsChecked==true,NotifyOnly=pointActions[2].IsChecked==true
+        };
+        if(p.Mode==2&&p.Days==0){Feedback("请选择至少一个星期。");return;}
+        if(p.NotifyOnly){
+            if(ExpiredPoint(p,old,DateTime.Now)){Feedback("请选择未来的日期和时间。");return;}
+            MessageEditor(p,old);
+        }else SavePoint(p);
+    }
+
+    // Text distinguishes reminders but does not rearm a time that has already fired.
+    static bool SameSchedule(ScreenPlan a,ScreenPlan b){
+        return PlanMark.KindOf(a)==PlanMark.KindOf(b)&&a.Start==b.Start&&a.Mode==b.Mode
+            &&(a.Mode!=0||a.DateTicks==b.DateTicks)&&(a.Mode!=2||a.Days==b.Days)
+            &&(!a.IdleWindow||(a.EndSecond==b.EndSecond&&a.IdleSeconds==b.IdleSeconds));
+    }
+
+    static bool ExpiredPoint(ScreenPlan p,ScreenPlan old,DateTime now){
+        return p.Mode==0&&new DateTime(p.DateTicks).AddSeconds(p.Start)<=now&&
+            !(p.NotifyOnly&&old!=null&&SameSchedule(p,old));
+    }
+
+    bool SavePoint(ScreenPlan p){
+        var old=plans.Find(x=>x.Id==p.Id);
+        var now=DateTime.Now;
+        if(ExpiredPoint(p,old,now)){Feedback("请选择未来的日期和时间。");return false;}
+        if(p.NotifyOnly&&old!=null&&SameSchedule(p,old)){
+            // The reminder may have fired while its text was being edited.
+            string message=p.Message;
+            p=old.Copy();
+            p.Message=message;
+        }else{
+            p.KeepMatchingSkips(old);
+            p.ArmedAt=now;
+        }
+        if(ConflictingAction(p,now))return false;
+        var next=new List<ScreenPlan>(plans);
+        if(old==null)next.Add(p);else next[next.IndexOf(old)]=p;
+        if(!Commit(next))return false;
+        if(p.NotifyOnly)Dismiss();
+        ShowSavedPlan(p);
+        Feedback(old==null?"计划已添加":"计划已更新");
+        if(old==null)OpenDrawer();else if(DrawerOpen&&!drawerClosing)RevealSelected();
+        return true;
+    }
+
+    void MessageEditor(ScreenPlan p,ScreenPlan old){
+        var pane=Dialog("提醒内容（选填）");
+        pane.Width=400;
+        var input=new TextBox{
+            Text=old!=null&&old.NotifyOnly?old.Message??"":"",
+            Height=86,FontSize=15,TextWrapping=TextWrapping.Wrap,
+            VerticalScrollBarVisibility=ScrollBarVisibility.Auto,
+            Margin=new Thickness(0,12,0,0),Padding=new Thickness(11,8,11,8)
+        };
+        Name(input,"提醒内容");
+        pane.Children.Add(input);
+        var meta=Row(pane,36,24,0,72);
+        Put(meta,0,Glyph(icons[(int)PlanKind.Notice],15,"NoticeColor")).HorizontalAlignment=HorizontalAlignment.Left;
+        string context=Fmt(p.Start)+" · "+FullRule(p);
+        var hint=Put(meta,1,Text(context,13,"Mute"));
+        var counter=Put(meta,2,Text("",13,"Mute"));
+        counter.TextAlignment=TextAlignment.Right;
+        Name(counter,"提醒字数");
+        var buttons=Row(pane,42,0,0);
+        Put(buttons,0,Btn("取消",Dismiss));
+        var submit=Put(buttons,1,Btn("保存提醒",()=>{
+            if(!SavePoint(p)){
+                hint.Text=note.Text;
+                hint.SetResourceReference(TextBlock.ForegroundProperty,"NoticeColor");
+            }
+        }));
+        submit.IsDefault=true;
+        submit.SetResourceReference(Control.BackgroundProperty,"Active");
+        submit.SetResourceReference(Control.ForegroundProperty,"ActiveInk");
+        Action refresh=()=>{
+            p.Message=ScreenPlan.CleanMessage(input.Text);
+            int length=ScreenPlan.MessageLength(p.Message);
+            bool valid=length<=ScreenPlan.MessageLimit;
+            submit.IsEnabled=valid;
+            counter.Text=length+" / "+ScreenPlan.MessageLimit;
+            hint.Text=valid?context:"提醒内容最多 "+ScreenPlan.MessageLimit+" 字。";
+            hint.SetResourceReference(TextBlock.ForegroundProperty,valid?"Mute":"NoticeColor");
+            counter.SetResourceReference(TextBlock.ForegroundProperty,valid?"Mute":"NoticeColor");
+        };
+        input.TextChanged+=delegate{refresh();};
+        refresh();
+        input.Focus();
+        input.CaretIndex=input.Text.Length;
+    }
     void Edit(){var p=Pick;if(p==null||editing!=null)return;editing=p.Id;date=new DateTime(p.DateTicks);weekMask=p.Days;rules[p.Mode].IsChecked=true;RuleChanged();sliders[3].Value=p.Minute/60;sliders[4].Value=p.Minute%60;sliders[5].Value=p.Second;SetPlanAction(!p.IdleWindow&&p.Wake,!p.IdleWindow,p.NotifyOnly);windowPlan.IsEnabled=false;save.Content=p.IdleWindow?"设置时段":"保存修改";cancel.Visibility=Visibility.Visible;RefreshRows();win.Activate();sliders[3].Focus();}
     void Pause(){
         var p=Pick;if(p==null)return;
@@ -864,17 +954,27 @@ internal sealed partial class RoundApp
         var candidate=next.Find(x=>x.Id==p.Id);candidate.On=!p.On;
         var now=DateTime.Now;
         candidate.ArmedAt=now;
-        if(candidate.On&&candidate.Mode==0&&candidate.Next(now)==DateTime.MaxValue&&!(candidate.IdleWindow&&candidate.ActiveForDate(now))){Feedback("请选择未来的时间再启用。");return;}
+        if(candidate.On&&candidate.Mode==0&&candidate.DateSkipError(new DateTime(candidate.DateTicks),now)!=null){Feedback("请选择未来的时间再启用。");return;}
         if(!ConflictingAction(candidate,now)&&Commit(next))Render();
     }
-    void Actions(){var p=Pick;edit.IsEnabled=p!=null&&editing==null;pause.IsEnabled=delete.IsEnabled=p!=null;pause.Content=p==null||p.On?"暂停":"启用";}
+    void Actions(){
+        var p=Pick;
+        edit.IsEnabled=p!=null&&editing==null;
+        pause.IsEnabled=delete.IsEnabled=p!=null;
+        pause.Content=p==null||p.On?"暂停":"启用";
+        if(DrawerOpen)RefreshDateAction(p,DateTime.Now);
+    }
     void SortPlans(bool byTime){
         sortDescending=sortByTime==byTime&&!sortDescending;sortByTime=byTime;Render();
         RevealSelected();
     }
     void Tick(){if(elapsed.IsRunning){int left=(int)Math.Ceiling(limit-elapsed.Elapsed.TotalSeconds);if(left<=0){elapsed.Reset();EnableDuration(true);Sync();status.Text=Off();RunMonitor.Log("倒计时息屏："+status.Text);}else duration.Text=Fmt(left);}
-        var t=DateTime.Now;var prev=previous;previous=t;if(prev.Ticks/TimeSpan.TicksPerSecond==t.Ticks/TimeSpan.TicksPerSecond)return;
-        bool refresh=prev.Minute!=t.Minute;
+        TickPlans(DateTime.Now,noticeToast.Push);
+    }
+
+    void TickPlans(DateTime t,Action<ICollection<NoticeStack.Notice>> showNotices){
+        var prev=previous;previous=t;if(prev.Ticks/TimeSpan.TicksPerSecond==t.Ticks/TimeSpan.TicksPerSecond)return;
+        bool refresh=prev.Minute!=t.Minute||prev.Date!=t.Date;
         if(plansEnabled&&t>=prev&&(t-prev).TotalSeconds<=3){
             var due=plans.Where(p=>p.On&&!p.IdleWindow).Select(p=>new {Plan=p,At=p.NextForTick(prev,t)}).Where(d=>d.At<=t).ToList();
             if(due.Count>0){
@@ -889,10 +989,11 @@ internal sealed partial class RoundApp
                     if(p.Mode==0)p.On=false;
                 }
                 if(Commit(next)){
-                    var notices=due.Where(d=>d.Plan.NotifyOnly).Select(d=>d.At).OrderBy(at=>at).ToList();
+                    var notices=due.Where(d=>d.Plan.NotifyOnly).OrderBy(d=>d.At)
+                        .Select(d=>new NoticeStack.Notice(d.At,d.Plan.Message)).ToList();
                     if(notices.Count>0){
-                        var atTime=notices[notices.Count-1];
-                        noticeToast.Push(notices);
+                        var atTime=notices[notices.Count-1].At;
+                        showNotices(notices);
                         if(!silent&&!simulation)System.Media.SystemSounds.Exclamation.Play();
                         Feedback(atTime.ToString("HH:mm:ss")+"  已提醒");
                         RunMonitor.Log("仅提醒 "+atTime.ToString("yyyy-MM-dd HH:mm:ss")+"，命中 "+notices.Count+" 条");
@@ -910,6 +1011,7 @@ internal sealed partial class RoundApp
             }
         }
         if(refresh)Render();
+        else if(DrawerOpen&&dateAction.IsEnabled&&t.Ticks>=dateActionUntil)Actions();
     }
     IInputElement restore;
     void BuildDrawer(){
@@ -927,7 +1029,12 @@ internal sealed partial class RoundApp
         BuildPlanHeader(top);
         var bottom=new StackPanel();DockPanel.SetDock(bottom,Dock.Bottom);pane.Children.Add(bottom);
         drawerNote=Text("",12,"Mute");bottom.Children.Add(drawerNote);
-        var a=Row(bottom,40,0,0,0);edit=Put(a,0,Btn("编辑",Edit));pause=Put(a,1,Btn("暂停",Pause));delete=Put(a,2,Btn("删除",ConfirmDelete));
+        var a=Row(bottom,40,0,126,0,0);
+        edit=Put(a,0,Btn("编辑",Edit));
+        dateAction=Put(a,1,Btn("",ToggleDateSkip));
+        ToolTipService.SetShowOnDisabled(dateAction,true);
+        pause=Put(a,2,Btn("暂停",Pause));
+        delete=Put(a,3,Btn("删除",ConfirmDelete));
         BuildPlanList(pane);
     }
     void OpenDrawer(){

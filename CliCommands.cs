@@ -66,11 +66,13 @@ internal sealed partial class RoundApp
             &&(next!=DateTime.MaxValue||p.Active(now));
         return new {
             id=p.Id,type=cliTypes[(int)PlanMark.KindOf(p)],at=Fmt(p.Start),repeat=cliRepeats[p.Mode],
+            message=p.NotifyOnly?p.Message:null,
             date=p.Mode==0?new DateTime(p.DateTicks).ToString("yyyy-MM-dd",CultureInfo.InvariantCulture):null,
             days=Enumerable.Range(1,7).Where(d=>p.Mode==2&&(p.Days&(1<<(d%7)))!=0).ToArray(),
             end=p.IdleWindow?Fmt(p.EndSecond):null,idleSeconds=p.IdleWindow?(int?)p.IdleSeconds:null,
             enabled=p.On,effective,active=effective&&p.Active(now),state=PlanState(p,now,next),
             nextAt=effective?Stamp(next):null,
+            skippedDates=(p.SkippedDates??new long[0]).Select(t=>new DateTime(t).ToString("yyyy-MM-dd",CultureInfo.InvariantCulture)).ToArray(),
             skippedOn=p.SkippedDay>0&&p.SkippedDay<=DateTime.MaxValue.Ticks
                 ?new DateTime(p.SkippedDay).ToString("yyyy-MM-dd",CultureInfo.InvariantCulture):null
         };
@@ -128,16 +130,14 @@ internal sealed partial class RoundApp
         return p;
     }
 
-    static bool SameRule(ScreenPlan a,ScreenPlan b)
+    static bool SamePlan(ScreenPlan a,ScreenPlan b)
     {
-        return PlanMark.KindOf(a)==PlanMark.KindOf(b)&&a.Start==b.Start&&a.Mode==b.Mode
-            &&(a.Mode!=0||a.DateTicks==b.DateTicks)&&(a.Mode!=2||a.Days==b.Days)
-            &&(!a.IdleWindow||(a.EndSecond==b.EndSecond&&a.IdleSeconds==b.IdleSeconds));
+        return SameSchedule(a,b)&&(!a.NotifyOnly||a.Message==b.Message);
     }
 
     static ScreenPlan ReadRule(CliRequest r,ScreenPlan old,DateTime now)
     {
-        if(old!=null&&!new[]{"at","type","repeat","days","date","end","idle-seconds"}.Any(key=>r[key]!=null))
+        if(old!=null&&!new[]{"at","type","repeat","days","date","end","idle-seconds","message"}.Any(key=>r[key]!=null))
             throw new CliError("请指定需要修改的计划字段。");
         var p=old==null?new ScreenPlan{On=true,DateTicks=now.Date.Ticks}:old.Copy();
         if(old==null||r["type"]!=null){
@@ -146,6 +146,13 @@ internal sealed partial class RoundApp
             p.NotifyOnly=kind==PlanKind.Notice;
             p.IdleWindow=kind==PlanKind.Window;
         }
+        if(r["message"]!=null){
+            if(!p.NotifyOnly)throw new CliError("只有 notify 计划能指定 --message。");
+            p.Message=ScreenPlan.CleanMessage(r["message"]);
+            if(ScreenPlan.MessageLength(p.Message)>ScreenPlan.MessageLimit)
+                throw new CliError("提醒内容最多 "+ScreenPlan.MessageLimit+" 字。");
+        }
+        if(!p.NotifyOnly)p.Message=null;
         if(old==null||r["at"]!=null){
             int start=ParseClock(r.Require("at"));
             p.Minute=start/60;p.Second=start%60;
@@ -170,10 +177,11 @@ internal sealed partial class RoundApp
         }else{
             if(r["end"]!=null||r["idle-seconds"]!=null)throw new CliError("只有 window 计划能指定 --end 和 --idle-seconds。");
             p.IdleSeconds=p.EndSecond=0;
-            if(p.Mode==0&&new DateTime(p.DateTicks).AddSeconds(p.Start)<=now)
+            if(ExpiredPoint(p,old,now))
                 throw new CliError("一次性计划须选择未来的日期和时间。");
         }
-        if(old!=null&&!SameRule(old,p)){
+        if(old!=null&&!SameSchedule(old,p)){
+            p.KeepMatchingSkips(old);
             if(old.Mode==0&&(old.LastDay!=0||old.SkippedDay!=0))p.On=true;
             p.LastDay=p.SkippedDay=0;
         }
@@ -184,7 +192,7 @@ internal sealed partial class RoundApp
     {
         foreach(var other in plans){
             if(other.Id==p.Id)continue;
-            if(checkDuplicate&&SameRule(p,other))
+            if(checkDuplicate&&SamePlan(p,other))
                 throw new CliError("已有相同规则，请核对已有计划。","duplicate",5,DescribePlan(other,now));
             if(p.Overlaps(other))
                 throw new CliError("与已有分时计划重叠。","window_conflict",5,DescribePlan(other,now));
@@ -200,21 +208,29 @@ internal sealed partial class RoundApp
         bool changed=true;
         if(r.Command=="plans add"||r.Command=="plans update"){
             p=ReadRule(r,old,now);
-            changed=old==null||!SameRule(p,old);
+            changed=old==null||!SamePlan(p,old);
             if(changed)ValidateChange(p,now,true);
+        }else if(r.Command=="plans skip"||r.Command=="plans unskip"){
+            DateTime day=ParseLocal(r.Require("date"),"yyyy-MM-dd");
+            string error=old.DateSkipError(day,now);
+            if(error!=null)throw new CliError(error);
+            bool skip=r.Command=="plans skip";
+            changed=old.DateSkipped(day.Ticks)!=skip;
+            p=changed?old.WithDateSkip(day,skip):old;
+            if(changed&&!skip)ValidateChange(p,now,false);
         }else if(r.Command!="plans delete"){
             p=old.Copy();
             p.On=r.Command=="plans resume";
             changed=p.On!=old.On;
             if(changed&&p.On){
-                if(p.Mode==0&&p.Next(now)==DateTime.MaxValue&&!p.Active(now))
+                if(p.Mode==0&&p.DateSkipError(new DateTime(p.DateTicks),now)!=null)
                     throw new CliError("该计划已过期、执行或跳过，请先调整时间。","expired",5);
                 ValidateChange(p,now,false);
             }
         }
         if(changed&&r.Apply){
             var next=new List<ScreenPlan>(plans);
-            if(p!=null)p.ArmedAt=now;
+            if(p!=null&&(old==null||p.On!=old.On||!SameSchedule(p,old)))p.ArmedAt=now;
             if(old==null){p.Id=Guid.NewGuid().ToString();next.Add(p);}
             else if(p==null)next.Remove(old);
             else next[next.IndexOf(old)]=p;

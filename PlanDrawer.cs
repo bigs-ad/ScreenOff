@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Linq;
 using System.Windows;
+using System.Windows.Automation;
 using System.Windows.Controls;
 using System.Windows.Media;
 
@@ -22,7 +23,9 @@ internal sealed partial class RoundApp
     readonly Button[] laneButtons = new Button[4];
     Canvas marks;
     ScrollViewer planScroll;
-    Button dayTitle, resetFilter;
+    Button dayTitle, resetFilter, dateAction;
+    long dateActionUntil;
+    string carryId;
     DateTime? chartDate;
     DateTime renderedDate;
     PlanKind? kindFilter;
@@ -151,6 +154,7 @@ internal sealed partial class RoundApp
     {
         kindFilter=kind;
         clusterIds=ids;
+        if(ids==null)carryId=null;
         selected=null;
         Render();
         planScroll.ScrollToTop();
@@ -158,6 +162,7 @@ internal sealed partial class RoundApp
 
     void SelectMark(PlanMark mark)
     {
+        carryId=mark.CarryId;
         if(mark.Plans.Count>1){
             SetFilter(mark.Kind,new HashSet<string>(mark.Plans.Select(p=>p.Id)));
             return;
@@ -173,9 +178,56 @@ internal sealed partial class RoundApp
     {
         if(kindFilter!=PlanMark.KindOf(plan))kindFilter=null;
         clusterIds=null;
+        carryId=null;
         selected=plan.Id;
         EndEdit();
         Render();
+    }
+
+    DateTime OccurrenceDate(ScreenPlan p,string carry)
+    {
+        // A single row can have two bars today. Prefer the bar explicitly selected;
+        // otherwise address today's start, or yesterday's if only its tail is shown.
+        if(p!=null&&p.IdleWindow&&p.EndSecond>0&&p.EndSecond<p.Start){
+            long day=renderedDate.Ticks/TimeSpan.TicksPerDay;
+            if((p.Id==carry||!p.Matches(day))&&p.Matches(day-1))return renderedDate.AddDays(-1);
+        }
+        return renderedDate;
+    }
+
+    void RefreshDateAction(ScreenPlan p,DateTime now)
+    {
+        var day=OccurrenceDate(p,carryId);
+        bool skipped=p!=null&&p.DateSkipped(day.Ticks);
+        string reason=p==null?"请先选择一条计划。":editing!=null?"请先完成编辑。":p.DateSkipError(day,now);
+        dateAction.Content=(skipped?"恢复 ":"跳过 ")+day.ToString("MM/dd");
+        dateAction.IsEnabled=reason==null&&!locked;
+        dateActionUntil=p==null?0:p.OccurrenceEndTicks(day.Ticks);
+        dateAction.SetResourceReference(Control.BackgroundProperty,skipped?"Active":"Surface");
+        dateAction.SetResourceReference(Control.ForegroundProperty,skipped?"ActiveInk":"Ink");
+        dateAction.ToolTip=reason??((skipped?"恢复 ":"只跳过 ")+day.ToString("yyyy-MM-dd")+" "+
+            (p.IdleWindow?WindowRange(p):Fmt(p.Start))+" 的"+kindNames[(int)PlanMark.KindOf(p)]);
+    }
+
+    void ToggleDateSkip()
+    {
+        var p=Pick;
+        if(p==null||locked||editing!=null)return;
+        var now=DateTime.Now;
+        var day=OccurrenceDate(p,carryId);
+        string reason=p.DateSkipError(day,now);
+        if(reason!=null){Feedback(reason);Actions();return;}
+        bool skip=!p.DateSkipped(day.Ticks);
+        var change=p.WithDateSkip(day,skip);
+        if(!skip&&ConflictingAction(change,now))return;
+        var next=new List<ScreenPlan>(plans);
+        next[next.IndexOf(p)]=change;
+        if(!Commit(next))return;
+        if(p.IdleWindow&&idleSwitch.IsChecked!=true)PollIdle();
+        UpdateTimedStatus(DateTime.Now);
+        Render();
+        RevealSelected();
+        Feedback((skip?"已跳过 ":"已恢复 ")+day.ToString("MM/dd")+" "+Fmt(p.Start)+" 的"+kindNames[(int)PlanMark.KindOf(p)]);
     }
 
     static double AxisX(double seconds)
@@ -198,7 +250,7 @@ internal sealed partial class RoundApp
         return number;
     }
 
-    void PlaceRange(Button button,List<PlanMark> ranges,int i,double y)
+    void PlaceRange(Button button,List<PlanMark> ranges,int i,double y,int excluded)
     {
         var mark=ranges[i];
         double center=AxisX(mark.Center),span=AxisX(mark.End)-AxisX(mark.Start);
@@ -207,23 +259,41 @@ internal sealed partial class RoundApp
         double right=Math.Min(center+half,i+1==ranges.Count?AxisX(PlanMark.DaySeconds)+13:Boundary(mark,ranges[i+1]));
         var face=new Canvas{Width=right-left-3,Height=22};
         bool grouped=mark.Plans.Count>1;
+        bool skipped=excluded==mark.Plans.Count;
         double width=Math.Min(face.Width,Math.Max(grouped?20:4,span-3));
         double x=Math.Max(0,Math.Min(face.Width-width,center-left-1.5-width/2));
-        var bar=Shell(grouped?BadgeText(mark.Plans.Count):null,5,"WindowColor");
+        var bar=Shell(grouped?BadgeText(mark.Plans.Count):null,5,skipped?"Mute":"WindowColor");
         At(face,bar,x,grouped?3:5,width,grouped?16:12);
+        if(grouped&&excluded>0){
+            // Keep the count readable even on a very short group of windows.
+            At(face,Glyph("M22 2 2 22",9,"Ink"),x+width/2-4.5,-5,9,9);
+        }else if(skipped){
+            bar.Opacity=0.6;
+            double size=Math.Min(16,face.Width);
+            double start=Math.Max(0,Math.Min(face.Width-size,x+(width-size)/2));
+            At(face,Glyph("M22 2 2 22",size,"Ink"),start,(22-size)/2,size,size);
+        }
         button.Content=face;
         At(marks,button,left,y-13,right-left,26);
     }
 
-    void PlaceIcon(Button button,PlanMark mark,double y)
+    void PlaceIcon(Button button,PlanMark mark,double y,int excluded)
     {
         int lane=(int)mark.Kind,n=mark.Plans.Count;
         var icon=new Canvas{Width=26,Height=26};
         double size=n==1?17:n<10?15:13;
-        At(icon,Glyph(icons[lane],size,kindBrushes[lane]),n==1?4.5:-1,n==1?4.5:7,size,size);
+        bool skipped=excluded==n;
+        string color=skipped?"Mute":kindBrushes[lane];
+        var glyph=Glyph(icons[lane],size,color);
+        At(icon,glyph,n==1?4.5:-1,n==1?4.5:7,size,size);
+        if(skipped){
+            glyph.Opacity=0.6;
+            At(icon,Glyph("M22 2 2 22",size+3,"Ink"),n==1?3:-2.5,n==1?3:5.5,size+3,size+3);
+        }
         if(n>1){
             double w=n>9?18:14;
-            At(icon,Shell(BadgeText(n),7,kindBrushes[lane]),28-w,-1,w,14);
+            At(icon,Shell(BadgeText(n),7,color),28-w,-1,w,14);
+            if(!skipped&&excluded>0)At(icon,Glyph("M22 2 2 22",9,"Mute"),17,15,9,9);
         }
         button.Content=icon;
         At(marks,button,AxisX(mark.Center)-PlanMark.IconWidth/2,y-15,PlanMark.IconWidth,30);
@@ -253,14 +323,20 @@ internal sealed partial class RoundApp
             string caption=kindNames[lane]+" "+Fmt(mark.Start);
             if(range)caption+=" 至 "+(mark.End==PlanMark.DaySeconds?"24:00:00":Fmt(mark.End));
             if(mark.Plans.Count>1)caption+=" 等 "+mark.Plans.Count+" 条";
+            int excluded=mark.Plans.Count(p=>p.DateSkipped(OccurrenceDate(p,mark.CarryId).Ticks));
+            bool skipped=excluded==mark.Plans.Count;
+            if(excluded>0)caption+=skipped?" 已跳过":" 已跳过 "+excluded+" 条";
             var button=FlatButton("时间轴 "+caption,()=>SelectMark(mark));
             button.Tag=mark;
-            button.ToolTip=String.Join("\n",mark.Plans.Take(6).Select(p=>PlanDescription(p,now)))+
+            string tip=String.Join("\n",mark.Plans.Take(6).Select(p=>PlanDescription(p,now,OccurrenceDate(p,mark.CarryId))))+
                 (mark.Plans.Count>6?"\n共 "+mark.Plans.Count+" 条":"");
+            if(excluded>0&&mark.Plans.Count>1)tip="已跳过 "+excluded+" / "+mark.Plans.Count+" 条\n"+tip;
+            if(mark.Kind==PlanKind.Notice&&mark.Plans.Any(p=>!String.IsNullOrWhiteSpace(p.Message)))MessageTip(button,tip);
+            else button.ToolTip=tip;
             ToolTipService.SetInitialShowDelay(button,150);
             double y=LaneY+lane*LanePitch;
-            if(range)PlaceRange(button,ranges,rangeIndex++,y);
-            else PlaceIcon(button,mark,y);
+            if(range)PlaceRange(button,ranges,rangeIndex++,y,excluded);
+            else PlaceIcon(button,mark,y,excluded);
             ((UIElement)button.Content).Opacity=(!plansEnabled||!mark.Plans.Any(p=>p.On)||(range&&idleSwitch.IsChecked==true))?0.45:
                 kindFilter.HasValue&&kindFilter!=mark.Kind?0.58:1;
         }
@@ -271,7 +347,8 @@ internal sealed partial class RoundApp
     {
         foreach(Button b in marks.Children){
             var mark=(PlanMark)b.Tag;
-            bool active=mark.Plans.Any(p=>p.Id==selected)||(clusterIds!=null&&clusterIds.Contains(mark.Plans[0].Id));
+            bool active=mark.Plans.Any(p=>(p.Id==selected||(clusterIds!=null&&clusterIds.Contains(p.Id)))
+                &&OccurrenceDate(p,mark.CarryId)==OccurrenceDate(p,carryId));
             if(!active&&mark.Kind==PlanKind.Window)b.Background=Brushes.Transparent;
             else b.SetResourceReference(Control.BackgroundProperty,active?"PlanSelected":"Panel");
         }
@@ -302,7 +379,7 @@ internal sealed partial class RoundApp
 
     string PlanState(ScreenPlan p,DateTime now,DateTime next)
     {
-        if(p.Mode==0&&p.SkippedDay!=0)return "已跳过";
+        if(p.Mode==0&&(p.SkippedDay!=0||p.DateSkipped(p.DateTicks)))return "已跳过";
         if(p.Mode==0&&p.LastDay!=0)return "已执行";
         if(!p.On||!plansEnabled)return "已暂停";
         if(p.IdleWindow){
@@ -313,10 +390,21 @@ internal sealed partial class RoundApp
         return p.IdleWindow?"待生效":"已启用";
     }
 
-    string PlanDescription(ScreenPlan p,DateTime now)
+    string PlanDescription(ScreenPlan p,DateTime now,DateTime day)
     {
         string when=p.IdleWindow?WindowRange(p)+" · 无操作 "+Fmt(p.IdleSeconds):Fmt(p.Start);
-        return kindNames[(int)PlanMark.KindOf(p)]+"  "+when+" · "+FullRule(p)+" · "+PlanState(p,now,p.Next(now));
+        string summary=kindNames[(int)PlanMark.KindOf(p)]+"  "+when+" · "+FullRule(p)+" · "+PlanState(p,now,p.Next(now));
+        if(p.DateSkipped(day.Ticks))summary+="\n已跳过 "+day.ToString("yyyy-MM-dd");
+        else if(day!=renderedDate)summary+="\n开始日期 "+day.ToString("yyyy-MM-dd");
+        return p.NotifyOnly&&!String.IsNullOrWhiteSpace(p.Message)?summary+"\n"+p.Message:summary;
+    }
+
+    static void MessageTip(FrameworkElement target,string text)
+    {
+        target.ToolTip=new TextBlock{Text=text,TextWrapping=TextWrapping.Wrap,MaxWidth=380,FontSize=14};
+        ToolTipService.SetInitialShowDelay(target,250);
+        ToolTipService.SetShowDuration(target,30000);
+        AutomationProperties.SetHelpText(target,text);
     }
 
     static string NextDay(DateTime now,DateTime next)
@@ -378,18 +466,37 @@ internal sealed partial class RoundApp
         string rule=ShortRule(p);
         repeat.Children.Add(Text(rule,rule.Length>=6?11.5:13));
         if(p.Mode==0)repeat.Children.Add(Text(new DateTime(p.DateTicks).ToString("yyyy-MM-dd"),11,"Mute"));
+        var day=OccurrenceDate(p,carryId);
+        bool skipped=p.DateSkipped(day.Ticks);
         string state=PlanState(p,now,next);
         bool suppressed=!plansEnabled||!p.On||(p.IdleWindow&&idleSwitch.IsChecked==true);
         bool active=!suppressed&&p.Active(now);
         string upcoming=suppressed?"—":active?"当前时段":NextDay(now,next);
         Put(body,3,Text(upcoming,upcoming.Length>6?12:13));
-        Put(body,4,Text(state,12,active?"Accent":"Mute"));
+        if(skipped){
+            var status=Put(body,4,new StackPanel{VerticalAlignment=VerticalAlignment.Center});
+            status.Children.Add(Text(day.ToString("MM/dd"),11,"Mute"));
+            status.Children.Add(Text("已跳过",12,"Mute"));
+        }else Put(body,4,Text(state,12,active?"Accent":"Mute"));
+        int height=p.IdleWindow||p.Mode==0||skipped?47:34;
+        bool custom=p.NotifyOnly&&!String.IsNullOrWhiteSpace(p.Message);
+        if(custom){
+            body.RowDefinitions.Add(new RowDefinition{Height=new GridLength(height-3)});
+            body.RowDefinitions.Add(new RowDefinition{Height=new GridLength(23)});
+            var message=Put(body,0,Text(p.Message,14));
+            Grid.SetColumnSpan(message,planWidths.Length);
+            Grid.SetRow(message,1);
+            message.Margin=new Thickness(0,0,4,4);
+            height+=23;
+        }
         if(!p.On||!plansEnabled)body.Opacity=0.68;
         var button=new Button{Content=body,Tag=p.Id,Padding=new Thickness(0),Margin=new Thickness(0,1,0,1),
-            Height=p.IdleWindow||p.Mode==0?47:34};
+            Height=height};
         button.Resources["ControlCorner"]=new CornerRadius(10);
-        button.ToolTip=PlanDescription(p,now)+(next==DateTime.MaxValue||suppressed?"":"\n下次执行  "+next.ToString("yyyy-MM-dd HH:mm:ss"));
-        Name(button,"计划 "+Fmt(p.Start)+" "+FullRule(p)+(kind==0?"":" "+kindNames[kind]));
+        string tip=PlanDescription(p,now,day)+(next==DateTime.MaxValue||suppressed?"":"\n下次执行  "+next.ToString("yyyy-MM-dd HH:mm:ss"));
+        if(custom)MessageTip(button,tip);else button.ToolTip=tip;
+        Name(button,"计划 "+Fmt(p.Start)+" "+FullRule(p)+(kind==0?"":" "+kindNames[kind])+
+            (custom?" "+p.Message:"")+(skipped?" "+day.ToString("MM/dd")+" 已跳过":""));
         PaintRow(button);
         button.Click+=delegate{selected=p.Id;RefreshRows();PaintMarks();};
         button.MouseDoubleClick+=delegate{if(editing==null){selected=p.Id;Edit();PaintMarks();}};
@@ -416,6 +523,7 @@ internal sealed partial class RoundApp
         var now=DateTime.Now;
         if(renderedDate!=(chartDate??now.Date)){
             renderedDate=chartDate??now.Date;
+            carryId=null;
             clusterIds=null;
         }
         SortCaption(timeHeader,"时间",sortByTime);
