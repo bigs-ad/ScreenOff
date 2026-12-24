@@ -1158,5 +1158,66 @@ internal sealed partial class RoundApp
     }
     void Dismiss(){if(overlay==null)return;((Panel)overlay.Parent).Children.Remove(overlay);overlay=null;if(secondaryMask!=null){((Panel)secondaryMask.Parent).Children.Remove(secondaryMask);secondaryMask=null;}drawerContent.IsEnabled=true;main.IsEnabled=true;if(restore!=null)Keyboard.Focus(restore);}
     void ConfirmDelete(){var p=Pick;if(p==null||!DrawerOpen||drawerClosing)return;var pane=Dialog("删除选中的计划？",true);var r=Row(pane,42,0,0);Put(r,0,Btn("取消",Dismiss)).Focus();Put(r,1,Btn("确认删除",()=>{Dismiss();if(Commit(plans.Where(x=>x.Id!=p.Id).ToList())){if(editing==p.Id)EndEdit();selected=null;Render();Feedback("计划已删除");}}));}
-    void Calendar(DateTime month){var pane=Dialog("选择执行日期",false,rules[0]);var first=new DateTime(month.Year,month.Month,1);var nav=Row(pane,42,48,0,48);var prev=Put(nav,0,Btn("‹",()=>Calendar(first.AddMonths(-1))));prev.IsEnabled=first.Year>1;Name(prev,"上个月");prev.Focus();var cap=Put(nav,1,Text(first.ToString("yyyy 年 M 月")));cap.TextAlignment=TextAlignment.Center;var next=Put(nav,2,Btn("›",()=>Calendar(first.AddMonths(1))));next.IsEnabled=first.Year<9999;Name(next,"下个月");var grid=new UniformGrid{Columns=7,Rows=7,Height=7*34};pane.Children.Add(grid);foreach(char c in "一二三四五六日"){var t=Text(c.ToString(),12,"Mute");t.TextAlignment=TextAlignment.Center;grid.Children.Add(t);}for(int i=0;i<((int)first.DayOfWeek+6)%7;i++)grid.Children.Add(new Border());for(int i=1;i<=DateTime.DaysInMonth(month.Year,month.Month);i++){var d=first.AddDays(i-1);var b=Btn(i.ToString(),()=>{date=d;RuleChanged();Dismiss();});b.Padding=new Thickness(1);b.Height=30;Name(b,d.ToString("yyyy-MM-dd"));if(d==date)b.SetResourceReference(Control.BackgroundProperty,"Line");grid.Children.Add(b);}pane.Children.Add(Btn("取消",Dismiss));}
+    void Calendar(DateTime selection,bool timeline=false)
+    {
+        var pane=timeline?Dialog("选择计划日期",true):Dialog("选择执行日期",false,rules[0]);
+        KeyboardNavigation.SetTabNavigation(pane,KeyboardNavigationMode.Cycle);
+        var first=new DateTime(selection.Year,selection.Month,1);
+        var nav=Row(pane,42,48,0,48);
+        if(timeline)nav.Margin=new Thickness(0,8,0,0);
+        var prev=Put(nav,0,new Button{Content=DateChevron(true)});Name(prev,"上个月");
+        var cap=Put(nav,1,Text("",timeline?16:14));cap.TextAlignment=TextAlignment.Center;
+        var next=Put(nav,2,new Button{Content=DateChevron(false)});Name(next,"下个月");
+        var grid=new UniformGrid{Columns=7,Rows=7,Height=7*(timeline?40:34)};
+        pane.Children.Add(grid);
+
+        Action<DateTime> choose=day=>{
+            Dismiss();
+            if(timeline)SelectChartDay(day);
+            else{date=day;RuleChanged();}
+        };
+        // Keep the dialog, navigation and focus in place when changing months.
+        Action<int> showMonth=offset=>{
+            first=first.AddMonths(offset);
+            prev.IsEnabled=first>DateTime.MinValue;
+            next.IsEnabled=first.Year<9999||first.Month<12;
+            cap.Text=first.ToString("yyyy 年 M 月");
+            grid.Children.Clear();
+            foreach(char c in "一二三四五六日"){
+                var t=Text(c.ToString(),12,"Mute");
+                t.TextAlignment=TextAlignment.Center;
+                grid.Children.Add(t);
+            }
+            int leading=((int)first.DayOfWeek+6)%7;
+            int days=DateTime.DaysInMonth(first.Year,first.Month);
+            // Only the timeline offers the neighbouring dates in the six-week grid.
+            int start=timeline&&prev.IsEnabled?-leading:0;
+            int end=timeline&&next.IsEnabled?42-leading:days;
+            for(int i=0;i<leading+start;i++)grid.Children.Add(new Border());
+            for(int index=start;index<end;index++){
+                var day=first.AddDays(index);
+                var button=Btn(day.Day.ToString(),()=>choose(day));
+                button.Padding=new Thickness(1);
+                Name(button,day.ToString("yyyy-MM-dd"));
+                if(timeline)TimelineCalendarDay(button,day,day==selection,day.Month!=first.Month);
+                else if(day==selection)button.SetResourceReference(Control.BackgroundProperty,"Line");
+                grid.Children.Add(button);
+            }
+        };
+        prev.Click+=delegate{showMonth(-1);};
+        next.Click+=delegate{showMonth(1);};
+        showMonth(0);
+        if(timeline){
+            var footer=Row(pane,42,0,108,82);
+            footer.Margin=new Thickness(0,8,0,0);
+            var key=Put(footer,0,new StackPanel{Orientation=Orientation.Horizontal});
+            key.Children.Add(SkipDot(false));
+            var legend=Text("有跳过记录",13,"Mute");
+            legend.Margin=new Thickness(7,0,0,0);
+            key.Children.Add(legend);
+            Put(footer,1,Btn("回到今天",()=>choose(DateTime.Today)));
+            Put(footer,2,Btn("取消",Dismiss));
+        }else pane.Children.Add(Btn("取消",Dismiss));
+        if(prev.IsEnabled)prev.Focus();else next.Focus();
+    }
 }

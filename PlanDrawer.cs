@@ -24,6 +24,7 @@ internal sealed partial class RoundApp
     Canvas marks;
     ScrollViewer planScroll;
     Button dayTitle, resetFilter, dateAction;
+    TextBlock dayCaption;
     long dateActionUntil;
     string carryId;
     DateTime? chartDate;
@@ -80,17 +81,31 @@ internal sealed partial class RoundApp
         canvas.Children.Add(child);
     }
 
+    static FrameworkElement DateChevron(bool previous)
+    {
+        return Glyph(previous?"M15 18l-6-6 6-6":"M9 18l6-6-6-6",13,"Mute");
+    }
+
     void BuildPlanHeader(StackPanel top)
     {
-        var h=Row(top,46,100,32,132,32,0,84);
+        var h=Row(top,46,100,32,150,32,0,84);
         Put(h,0,Text("计划列表",20)).FontWeight=FontWeights.SemiBold;
         var prev=Put(h,1,FlatButton("时间轴前一天",()=>MoveDay(-1)));
         var next=Put(h,3,FlatButton("时间轴后一天",()=>MoveDay(1)));
-        prev.Content=Glyph("M15 18l-6-6 6-6",13,"Mute");
-        next.Content=Glyph("M9 18l6-6-6-6",13,"Mute");
+        prev.Content=DateChevron(true);
+        next.Content=DateChevron(false);
         prev.ToolTip="前一天";next.ToolTip="后一天";
-        dayTitle=Put(h,2,FlatButton("时间轴回到今天",()=>MoveDay(0)));
-        dayTitle.ToolTip="回到今天";
+        dayTitle=Put(h,2,FlatButton("时间轴选择日期",()=>{
+            if(DrawerOpen&&!drawerClosing)Calendar(chartDate??DateTime.Today,true);
+        }));
+        dayTitle.Margin=new Thickness(1,5,1,5);
+        dayTitle.SetResourceReference(Control.BackgroundProperty,"Surface");
+        var title=new StackPanel{Orientation=Orientation.Horizontal};
+        title.Children.Add(Glyph("M8 2v4 M16 2v4 M3 10h18 M5 4h14a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2Z",14,"Mute"));
+        dayCaption=Text("",13);
+        dayCaption.Margin=new Thickness(5,0,0,0);
+        title.Children.Add(dayCaption);
+        dayTitle.Content=title;
         fold=Put(h,5,Btn("收起 ›",CloseDrawer));Name(fold,"收起计划列表");
 
         var axis=new Canvas{Height=165};
@@ -140,9 +155,50 @@ internal sealed partial class RoundApp
 
     void MoveDay(int offset)
     {
-        var day=offset==0?DateTime.Today:(chartDate??DateTime.Today).AddDays(offset);
+        var day=chartDate??DateTime.Today;
+        if((offset<0&&day==DateTime.MinValue)||(offset>0&&day==DateTime.MaxValue.Date))return;
+        SelectChartDay(day.AddDays(offset));
+    }
+
+    void SelectChartDay(DateTime day)
+    {
         chartDate=day==DateTime.Today?(DateTime?)null:day;
         Render();
+    }
+
+    static FrameworkElement SkipDot(bool chosen)
+    {
+        var dot=new System.Windows.Shapes.Ellipse{Width=6,Height=6};
+        dot.SetResourceReference(System.Windows.Shapes.Shape.FillProperty,chosen?"ActiveInk":"WakeColor");
+        return dot;
+    }
+
+    void TimelineCalendarDay(Button button,DateTime day,bool chosen,bool adjacent)
+    {
+        var cell=new Grid{Height=27};
+        bool today=day==DateTime.Today;
+        bool boundary=adjacent&&(day.Day==1||day.Day==DateTime.DaysInMonth(day.Year,day.Month));
+        string ink=chosen?"ActiveInk":today?"Accent":adjacent?"Mute":"Ink";
+        var number=Text(boundary?day.ToString("M/d"):day.Day.ToString(),adjacent?12:14,ink);
+        number.Margin=new Thickness(0,0,0,6);
+        if(chosen||today)number.FontWeight=FontWeights.SemiBold;
+        if(chosen)button.SetResourceReference(Control.BackgroundProperty,"Active");
+        else if(adjacent)button.Background=Brushes.Transparent;
+        if(adjacent)button.ToolTip=day.ToString("yyyy-MM-dd");
+        cell.Children.Add(number);
+        button.Content=cell;
+
+        // Use every plan's explicit start-date exceptions, not the filtered rows or overnight tails.
+        var skipped=plans.Where(p=>p.DateSkipped(day.Ticks)).OrderBy(p=>p.Start).ToList();
+        if(skipped.Count==0)return;
+        var dot=SkipDot(chosen);
+        dot.VerticalAlignment=VerticalAlignment.Bottom;
+        cell.Children.Add(dot);
+        string details=String.Join("\n",skipped.Take(6).Select(p=>
+            (p.IdleWindow?WindowRange(p):Fmt(p.Start))+"  "+kindNames[(int)PlanMark.KindOf(p)]+
+            (p.NotifyOnly&&!String.IsNullOrWhiteSpace(p.Message)?" · "+p.Message:"")));
+        MessageTip(button,day.ToString("yyyy-MM-dd")+" · 已跳过 "+skipped.Count+" 条\n"+details+
+            (skipped.Count>6?"\n另有 "+(skipped.Count-6)+" 条":""));
     }
 
     void FilterByKind(PlanKind kind)
@@ -304,8 +360,9 @@ internal sealed partial class RoundApp
         var day=chartDate??now.Date;
         string dateLabel=(day==now.Date?"今天  ":day.Year!=now.Year?day.ToString("yyyy/"):"")+
             day.ToString("MM/dd")+"  周"+"日一二三四五六"[(int)day.DayOfWeek];
-        dayTitle.Content=dateLabel;
-        dayTitle.ToolTip=day.ToString("yyyy-MM-dd")+" · 回到今天";
+        dayCaption.Text=dateLabel;
+        dayTitle.ToolTip=day.ToString("yyyy-MM-dd")+" · 选择日期";
+        AutomationProperties.SetHelpText(dayTitle,dateLabel);
         marks.Children.Clear();
         for(int i=0;i<4;i++){
             bool chosen=kindFilter==(PlanKind)i;

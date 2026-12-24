@@ -182,7 +182,8 @@ try{
    Click '时间轴前一天'
    Check ([bool](El '时间轴 仅提醒 16:30:00')) '返回今天显示一次性计划'
    Click '时间轴前一天'
-   Click '时间轴回到今天'
+   Click '时间轴选择日期'
+   Click '回到今天'
    Click '时间轴 仅提醒 12:00:00 等 2 条'
    Check (@(PlanNames).Count -eq 2 -and !(El '删除').Current.IsEnabled) '聚合图标只显示相关记录，未误选'
    Click '计划 12:05:00 每天 仅提醒'
@@ -259,7 +260,8 @@ try{
    Check ((El '时间轴 分时息屏 00:00:00 至 00:30:00') -and !(El '时间轴 分时息屏 23:00:00 至 24:00:00')) '跨午夜只取昨天计划延伸到今天的部分'
    Click '时间轴前一天'
    Check ((El '时间轴 分时息屏 23:00:00 至 24:00:00') -and !(El '时间轴 分时息屏 00:00:00 至 00:30:00')) '按起始星期绘制前一天时段'
-   Click '时间轴回到今天'
+   Click '时间轴选择日期'
+   Click '回到今天'
    Click '时间轴 息屏 23:59:59'
    Click '编辑'
    function SelectedTime {
@@ -1034,7 +1036,7 @@ try{
  $anchors=@('选择执行日期','上个月','下个月','取消')
  $baseline=@($anchors | ForEach-Object {(El $_).Current.BoundingRectangle})
  for($i=0;$i -lt 150;$i++){
-    $weeks=[Math]::Ceiling(((([int]$month.DayOfWeek+6)%7)+[DateTime]::DaysInMonth($month.Year,$month.Month))/7)
+    $weeks=[int][Math]::Ceiling(((([int]$month.DayOfWeek+6)%7)+[DateTime]::DaysInMonth($month.Year,$month.Month))/7)
     $seen[$weeks]=$true
     for($j=0;$j -lt $anchors.Length;$j++){if(!(El $anchors[$j]).Current.BoundingRectangle.Equals($baseline[$j])){throw "日历布局变动: $month"}}
     if($seen.Count -eq 3){break}

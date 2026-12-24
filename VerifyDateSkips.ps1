@@ -19,6 +19,21 @@ function GoDay($name) {
         [Windows.Automation.AutomationProperties]::GetName($_) -eq $name
     })
 }
+function CalendarButton($name) {
+    $pane = (Field $view 'overlay').Children[1].Child
+    $buttons = @($pane.Children | Where-Object { $_ -is [Windows.Controls.Panel] } |
+        ForEach-Object { $_.Children } | Where-Object {
+            $_ -is [Windows.Controls.Button] -and
+            ([Windows.Automation.AutomationProperties]::GetName($_) -eq $name -or $_.Content -eq $name)
+        })
+    if ($buttons.Count -ne 1) { throw "日历找不到唯一按钮 $name" }
+    $buttons[0]
+}
+function HasDot($button) {
+    @($button.Content.Children | Where-Object {
+        $_ -is [Windows.Shapes.Ellipse] -and $_.ActualWidth -gt 0 -and $_.ActualHeight -gt 0
+    }).Count -eq 1
+}
 function Marker($kind,$seconds) {
     $buttons = @((Field $view 'marks').Children | Where-Object {
         $_.Tag.Kind.ToString() -eq $kind -and $_.Tag.Start -eq $seconds
@@ -80,6 +95,11 @@ Check ((Request $restore).error.code -eq 'action_conflict' -and (Rule $wake).ski
 Press (Marker Off 48000)
 Press $toggle
 Check ((Rule $off).enabled -and (Rule $off).state -eq '已跳过' -and !(Request @('status')).data.nextOffAt) '一次性息屏可跳过且不再参与预计息屏'
+GoDay '时间轴选择日期'
+$marked = CalendarButton $date
+$tip = $marked.ToolTip.Text
+Check ((HasDot $marked) -and $tip.Contains('已跳过 2 条') -and $tip.Contains('息屏') -and $tip.Contains('亮屏')) '选中日也显示圆点，同秒两种计划均列入提示'
+Press (CalendarButton '取消')
 Press (Field $view 'pause')
 Press (Field $view 'pause')
 Check ((Rule $off).enabled -and (Rule $off).skippedDates[0] -eq $date) '暂停再启用不清除日期例外'
@@ -121,6 +141,57 @@ PickRow $one
 Press $toggle
 Check ((Rule $one).skippedDates[0] -eq $date -and !(Rule $two).skippedDates.Count -and
     (Field $view 'rows').Children.Count -eq 2) '仅影响聚合组中的一条提醒，保持筛选'
+
+# A matching weekday in the following month, distinct from the already skipped week.
+$nextMonth = [datetime]::new($day.Year,$day.Month,1).AddMonths(1)
+$target = $nextMonth.AddDays(7 + (7 + [int]$day.DayOfWeek - [int]$nextMonth.DayOfWeek) % 7)
+$targetDate = Iso $target
+foreach ($id in $wake,$window) {
+    $result = Request @('plans','skip','--id',$id,'--date',$targetDate,'--apply')
+    if (!$result.applied) { throw $result.error.message }
+}
+$saved = (Get-FileHash -LiteralPath $file).Hash
+$draft = Field $view 'date'
+GoDay '时间轴选择日期'
+$modal = Field $view 'overlay'
+$size = $modal.Children[1].RenderSize
+Check ($modal.Parent -eq (Field $view 'drawerLayers') -and
+    (CalendarButton $date).ToolTip.Text -like '*仅提醒*提交报告*') '日历在抽屉内打开，提示区分同秒提醒'
+Press (CalendarButton '下个月')
+$marked = CalendarButton $targetDate
+Check ((HasDot $marked) -and $marked.ToolTip.Text -like '*已跳过 2 条*14:20:00*亮屏*23:00:00*次日*分时息屏*' -and
+    !(HasDot (CalendarButton (Iso $target.AddDays(1))))) '只看提醒时仍标出所有计划，跨夜只标开始日'
+Check ($modal -eq (Field $view 'overlay') -and $modal.Children[1].RenderSize -eq $size -and
+    (Field $view 'renderedDate') -eq $day) '翻月不重开或改变弹框大小，不提前切换时间轴'
+Press (CalendarButton '取消')
+Check (!(Field $view 'overlay') -and (Field $view 'renderedDate') -eq $day -and
+    (Field $view 'selected') -eq $one) '取消浏览保留日期和选中计划'
+GoDay '时间轴选择日期'
+Press (CalendarButton '下个月')
+Press (CalendarButton $targetDate)
+Check (!(Field $view 'overlay') -and (Field $view 'renderedDate') -eq $target -and
+    (Field $view 'kindFilter').ToString() -eq 'Notice' -and (Field $view 'date') -eq $draft -and
+    (Get-FileHash -LiteralPath $file).Hash -eq $saved) '跨月选日保留类型筛选，不改编辑日期和计划文件'
+Press (Marker Wake 51600)
+Press $toggle
+GoDay '时间轴选择日期'
+$remaining = CalendarButton $targetDate
+Check ((HasDot $remaining) -and $remaining.ToolTip.Text -like '*已跳过 1 条*分时息屏*' -and
+    $remaining.ToolTip.Text -notlike '*亮屏*') '恢复一条后圆点仍在，提示只列剩余计划'
+Press (CalendarButton '取消')
+Press (Marker Window 82800)
+Press $toggle
+GoDay '时间轴选择日期'
+Check (!(HasDot (CalendarButton $targetDate)) -and !(CalendarButton $targetDate).ToolTip) '恢复当天最后一条后移除标记与提示'
+Press (CalendarButton '上个月')
+Check (HasDot (CalendarButton $date)) '回到原月份仍显示另一日期的跳过记录'
+Press (CalendarButton (Iso $nextMonth))
+Check ((Field $view 'renderedDate') -eq $nextMonth) '可直接选择月末后显示的下月日期'
+GoDay '时间轴选择日期'
+Press (CalendarButton '回到今天')
+Check (!(Field $view 'overlay') -and !(Field $view 'chartDate') -and
+    (Field $view 'renderedDate') -eq [datetime]::Today) '回到今天恢复自动跟随日期'
+
 $stamp = $day.AddHours(15.5)
 SetField $view previous ($stamp.AddSeconds(-1))
 $consumer = $type.GetMethod('TickPlans',$binding).GetParameters()[1].ParameterType
