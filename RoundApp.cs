@@ -60,7 +60,7 @@ internal sealed partial class RoundApp
     readonly JavaScriptSerializer json = new JavaScriptSerializer();
     readonly DispatcherTimer tick = new DispatcherTimer { Interval=TimeSpan.FromMilliseconds(200) };
     readonly ScheduledOffToast offToast = new ScheduledOffToast();
-    readonly ScheduledOffToast noticeToast = new ScheduledOffToast();
+    readonly NoticeStack noticeToast = new NoticeStack();
     List<ScreenPlan> plans = new List<ScreenPlan>();
     string folder, file, editing, selected;
     DateTime date, previous;
@@ -750,7 +750,6 @@ internal sealed partial class RoundApp
         return best;
     }
     void UpdateTimedStatus(DateTime now){
-        noticeToast.Expire(now);
         DateTime timedOff;string source;
         DateTime best=FindNextOff(now,out timedOff,out source);
         string display=best==DateTime.MaxValue?"暂无":(best.Date==now.Date?"":best.Date==now.Date.AddDays(1)?"明天 ":best.ToString("yyyy-MM-dd "))+best.ToString("HH:mm:ss")+" · "+source;
@@ -890,10 +889,10 @@ internal sealed partial class RoundApp
                     if(p.Mode==0)p.On=false;
                 }
                 if(Commit(next)){
-                    var notices=due.Where(d=>d.Plan.NotifyOnly).ToList();
+                    var notices=due.Where(d=>d.Plan.NotifyOnly).Select(d=>d.At).OrderBy(at=>at).ToList();
                     if(notices.Count>0){
-                        var atTime=notices.Max(d=>d.At);
-                        noticeToast.Notify(atTime,dark);
+                        var atTime=notices[notices.Count-1];
+                        noticeToast.Push(notices);
                         if(!silent&&!simulation)System.Media.SystemSounds.Exclamation.Play();
                         Feedback(atTime.ToString("HH:mm:ss")+"  已提醒");
                         RunMonitor.Log("仅提醒 "+atTime.ToString("yyyy-MM-dd HH:mm:ss")+"，命中 "+notices.Count+" 条");

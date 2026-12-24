@@ -20,6 +20,7 @@ public class RoundWindow {
  delegate bool WindowVisitor(IntPtr h,IntPtr arg);
  [DllImport("user32")] static extern bool EnumWindows(WindowVisitor visit,IntPtr arg);
  [DllImport("user32")] static extern uint GetWindowThreadProcessId(IntPtr h,out int pid);
+ public static bool BelongsTo(IntPtr h,int process) {int pid;return GetWindowThreadProcessId(h,out pid)!=0 && pid==process;}
  public static IntPtr VisibleWindow(int process,string caption){
    IntPtr found=IntPtr.Zero;
    EnumWindows(delegate(IntPtr h,IntPtr arg){
@@ -118,6 +119,21 @@ function SetPlanTime($time){
 }
 function CloseTest {if($p -and !$p.HasExited){$p.CloseMainWindow()|Out-Null;if(!$p.WaitForExit(3000)){$p.Kill()}}}
 function ReadRows {for($i=0;$i -lt 5;$i++){try{return ([IO.File]::ReadAllText($file) | ConvertFrom-Json)}catch [IO.IOException]{if($i -eq 4){throw};Start-Sleep -Milliseconds 100}}}
+function NoticeButtons {
+ $ae=[System.Windows.Automation.AutomationElement]
+ $c=[System.Windows.Automation.AndCondition]::new([System.Windows.Automation.PropertyCondition]::new($ae::NameProperty,'知道了'),[System.Windows.Automation.PropertyCondition]::new($ae::ControlTypeProperty,[System.Windows.Automation.ControlType]::Button))
+ $noticeRoot.FindAll([System.Windows.Automation.TreeScope]::Descendants,$c) | Sort-Object {$_.Current.BoundingRectangle.Top}
+}
+function Acknowledge($button) {
+ $box=$button.Current.BoundingRectangle
+ $pt=[Drawing.Point]::new([int]($box.X+$box.Width/2),[int]($box.Y+$box.Height/2))
+ $target=[IntPtr]$noticeRoot.Current.NativeWindowHandle
+ if ($noticeRoot.Current.ProcessId -ne $p.Id -or [RoundWindow]::WindowFromPoint($pt) -ne $target) {throw '提醒按钮未正确命中测试窗口'}
+ # Check WM_MOUSEACTIVATE independently: UI Automation can activate a window before invoking its button.
+ if ([RoundWindow]::SendMessage($target,33,$target,0x2010001) -ne 3) {throw '提醒未阻止鼠标激活窗口'}
+ $button.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke()
+ Start-Sleep -Milliseconds 450
+}
 function Snap($name,$root=$r,$windowHandle=$p.MainWindowHandle){[IO.Directory]::CreateDirectory($env:SCREENOFF_TEST_DIR)|Out-Null;$b=$root.Current.BoundingRectangle;$bmp=[Drawing.Bitmap]::new([int]$b.Width,[int]$b.Height);$g=[Drawing.Graphics]::FromImage($bmp);$dc=$g.GetHdc();try{[RoundWindow]::PrintWindow($windowHandle,$dc,2)|Out-Null}finally{$g.ReleaseHdc($dc)};$bmp.Save((Join-Path $env:SCREENOFF_TEST_DIR $name));$g.Dispose();$bmp.Dispose()}
 try{
  if($TimelineOnly){
@@ -340,7 +356,7 @@ try{
    return
  }
  if($NoticeOnly){
-   $due=(Get-Date).AddSeconds(9)
+   $due=(Get-Date).AddSeconds(11)
    SetPlanTime $due
    SelectOption '计划动作：仅提醒'
    Click '添加计划'
@@ -352,10 +368,16 @@ try{
    Snap 'notice-edit.png'
    Write-Output $env:SCREENOFF_TEST_DIR
    Click '保存修改'
+   foreach($delay in 7,9){
+     SetPlanTime $due.AddSeconds($delay)
+     SelectOption '计划动作：仅提醒'
+     Click '添加计划'
+   }
    CloseTest
    Launch
    $fc=[System.Windows.Automation.PropertyCondition]::new([System.Windows.Automation.AutomationElement]::AutomationIdProperty,'NextScreenOff')
    Check ($r.FindFirst([System.Windows.Automation.TreeScope]::Descendants,$fc).Current.Name -eq '暂无') '重启后不计入预计息屏'
+   $main=$p.MainWindowHandle
    Click '最小化'
    $early=$false
    do {
@@ -363,13 +385,101 @@ try{
      if([RoundWindow]::VisibleWindow($p.Id,'即将息屏提醒') -ne 0){$early=$true}
      $h=[RoundWindow]::VisibleWindow($p.Id,'定时提醒')
    }while($h -eq 0 -and (Get-Date) -lt $due.AddSeconds(2))
-   Check (!$early -and $h -ne 0 -and [RoundWindow]::VisibleWindow($p.Id,'息屏提醒操作') -eq 0) '到点只弹提醒，无息屏倒数或操作按钮'
+   Check (!$early -and $h -ne 0 -and [RoundWindow]::VisibleWindow($p.Id,'息屏提醒操作') -eq 0) '到点只弹提醒，无息屏倒数或暂不息屏按钮'
    Start-Sleep -Milliseconds 500
-   Snap 'notice.png' ([System.Windows.Automation.AutomationElement]::FromHandle($h)) $h
-   Check ((ReadRows).LastDay -eq $due.Date.Ticks -and (ReadRows).On) '记录本次并保留每天重复'
+   $noticeRoot=[System.Windows.Automation.AutomationElement]::FromHandle($h)
+   Snap 'notice.png' $noticeRoot $h
+   $first=@(NoticeButtons)
+   Check ($first.Count -eq 1 -and $first[0].Current.HelpText.Contains($due.ToString('HH:mm:ss'))) '到点可逐条确认，按钮对应提醒时间'
+   $initial=$first[0].Current.BoundingRectangle
+   $point=[Drawing.Point]::new([int]($initial.X+$initial.Width/2),[int]($initial.Y+$initial.Height/2))
+   Check ([RoundWindow]::WindowFromPoint($point) -eq $h -and [RoundWindow]::IsIconic($main)) '按钮可点击且未还原主窗口'
+   $empty=[Drawing.Point]::new($point.X,[int]$noticeRoot.Current.BoundingRectangle.Top+10)
+   Check ([RoundWindow]::WindowFromPoint($empty) -ne $h) '透明空白区域不挡桌面'
    Start-Sleep -Seconds 5
+   Check ([RoundWindow]::IsWindowVisible($h) -and @(NoticeButtons).Count -eq 1) '无人确认超过 5 秒仍显示'
+   $samples=while((Get-Date) -lt $due.AddSeconds(8)){
+     $first[0].Current.BoundingRectangle.Top
+     Start-Sleep -Milliseconds 20
+   }
+   while((Get-Date) -lt $due.AddSeconds(10)){Start-Sleep -Milliseconds 100}
+   $buttons=@(NoticeButtons)
+   Check ($buttons.Count -eq 3 -and $buttons[0].Current.HelpText.Contains($due.ToString('HH:mm:ss')) -and $buttons[1].Current.HelpText.Contains($due.AddSeconds(7).ToString('HH:mm:ss')) -and $buttons[2].Current.HelpText.Contains($due.AddSeconds(9).ToString('HH:mm:ss'))) '旧提醒依次上移，最新一条位于底部'
+   $top=$buttons[0].Current.BoundingRectangle;$mid=$buttons[1].Current.BoundingRectangle;$bottom=$buttons[2].Current.BoundingRectangle
+   Check ($top.Bottom -lt $mid.Top -and $mid.Bottom -lt $bottom.Top -and $bottom.Top -eq $initial.Top) '提醒互不遮挡，底部位置固定'
+   Write-Output "上移位置采样：$(($samples | Select-Object -Unique) -join ', ')"
+   Check ([RoundWindow]::GetForegroundWindow() -ne $h -and [RoundWindow]::IsIconic($main)) '新提醒弹出不抢焦点，不激活最小化的主窗口'
+   Snap 'notice-stack.png' $noticeRoot $h
+   $before=(Get-FileHash $file).Hash
+   Acknowledge $buttons[1]
+   $left=@(NoticeButtons)
+   Check ($left.Count -eq 2 -and $left[0].Current.BoundingRectangle.Top -eq $mid.Top -and $left[1].Current.BoundingRectangle.Top -eq $bottom.Top -and $left[0].Current.HelpText.Contains($due.ToString('HH:mm:ss'))) '确认中间一条，仅上方提醒下移补位'
+   Check ([RoundWindow]::IsIconic($main)) '确认按钮使用不激活窗口的鼠标响应，主窗口仍最小化'
+   [RoundWindow]::ShowWindow($main,9)|Out-Null
+   Act '深色模式' ([System.Windows.Automation.TogglePattern]::Pattern) 'Toggle'
+   Click '设置'
+   Click '完成'
+   Click '最小化'
+   Check (@(NoticeButtons).Count -eq 2 -and [RoundWindow]::IsWindowVisible($h)) '操作其他窗口、切换主题和再次最小化不清除提醒'
+   Snap 'notice-light.png' $noticeRoot $h
+   Acknowledge $left[1]
+   Check (@(NoticeButtons).Count -eq 1 -and $left[0].Current.BoundingRectangle.Top -eq $initial.Top) '确认最新提醒后旧提醒补到底部'
+   Acknowledge $left[0]
+   Check ([RoundWindow]::VisibleWindow($p.Id,'定时提醒') -eq 0) '全部确认后弹窗关闭'
+   Check ((Get-FileHash $file).Hash -eq $before -and @(ReadRows | Where-Object {$_.On -and $_.LastDay}).Count -eq 3) '仅记录三次触发，确认不改变后续重复计划'
    $log=Get-Content (Join-Path $env:SCREENOFF_TEST_DIR 'runtime.log') -Raw
-   Check ($log -match '仅提醒' -and $log -notmatch '到点计划' -and [RoundWindow]::VisibleWindow($p.Id,'定时提醒') -eq 0) '自动淡出且没有执行屏幕动作'
+   Check ($log -match '仅提醒' -and $log -notmatch '到点计划') '未执行屏幕动作'
+
+   [RoundWindow]::ShowWindow($main,9)|Out-Null
+   $again=(Get-Date).AddSeconds(5)
+   SetPlanTime $again
+   SelectOption '计划动作：仅提醒'
+   Click '添加计划'
+   SetPlanTime $again.AddSeconds(4)
+   SelectOption '计划动作：息屏'
+   Click '添加计划'
+   Click '最小化'
+   while((Get-Date) -lt $again.AddMilliseconds(600)){Start-Sleep -Milliseconds 80}
+   $h=[RoundWindow]::VisibleWindow($p.Id,'定时提醒')
+   $skipWindow=[RoundWindow]::VisibleWindow($p.Id,'息屏提醒操作')
+   $preview=[RoundWindow]::VisibleWindow($p.Id,'即将息屏提醒')
+   Check ($h -ne 0 -and $skipWindow -ne 0 -and $preview -ne 0) '确认清空后再次触发，可与即将息屏同时显示'
+   $noticeRoot=[System.Windows.Automation.AutomationElement]::FromHandle($h)
+   $offRoot=[System.Windows.Automation.AutomationElement]::FromHandle($preview)
+   Check ($noticeRoot.Current.BoundingRectangle.Bottom -lt $offRoot.Current.BoundingRectangle.Top) '两种弹窗分开排列'
+   Acknowledge @(NoticeButtons)[0]
+   Check (![RoundWindow]::IsWindowVisible($h) -and [RoundWindow]::IsWindowVisible($preview)) '知道了不会跳过即将执行的息屏'
+   $skipRoot=[System.Windows.Automation.AutomationElement]::FromHandle($skipWindow)
+   $skipCondition=[System.Windows.Automation.PropertyCondition]::new([System.Windows.Automation.AutomationElement]::NameProperty,'暂不息屏')
+   $skipRoot.FindFirst([System.Windows.Automation.TreeScope]::Descendants,$skipCondition).GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke()
+   Start-Sleep -Milliseconds 400
+   Check (@(ReadRows | Where-Object {$_.SkippedDay -and !$_.NotifyOnly}).Count -eq 1) '暂不息屏仍独立可用'
+
+   CloseTest
+   Add-Type -AssemblyName System.Windows.Forms
+   $many=2+[int](([Windows.Forms.Screen]::AllScreens | ForEach-Object {$_.Bounds.Height} | Measure-Object -Maximum).Maximum/78)
+   $last=(Get-Date).AddSeconds(5)
+   $stack=@(foreach($i in 1..$many){
+     $at=if($i -eq 1){$last.AddSeconds(-1)}else{$last}
+     @{Id="notice$i";Mode=1;On=$true;NotifyOnly=$true;Minute=60*$at.Hour+$at.Minute;Second=$at.Second;DateTicks=$at.Date.Ticks}
+   })
+   [IO.File]::WriteAllText($file,(ConvertTo-Json -InputObject $stack))
+   Launch
+   Click '最小化'
+   while((Get-Date) -lt $last.AddMilliseconds(600)){Start-Sleep -Milliseconds 80}
+   $h=[RoundWindow]::VisibleWindow($p.Id,'定时提醒')
+   $noticeRoot=[System.Windows.Automation.AutomationElement]::FromHandle($h)
+   $barCondition=[System.Windows.Automation.PropertyCondition]::new([System.Windows.Automation.AutomationElement]::ControlTypeProperty,[System.Windows.Automation.ControlType]::ScrollBar)
+   $range=$noticeRoot.FindFirst([System.Windows.Automation.TreeScope]::Descendants,$barCondition).GetCurrentPattern([System.Windows.Automation.RangeValuePattern]::Pattern)
+   $visible=@(NoticeButtons)
+   Check ($range.Current.Maximum -gt 0 -and $range.Current.Value -eq $range.Current.Maximum -and $range.Current.Value+$visible.Count -eq $many -and $visible[-1].Current.HelpText.Contains($last.ToString('HH:mm:ss'))) '超出工作区时默认显示最新提醒，同秒到达也不丢失'
+   $range.SetValue(0)
+   Start-Sleep -Milliseconds 150
+   $oldest=@(NoticeButtons)[0]
+   Check ($oldest.Current.HelpText.Contains($last.AddSeconds(-1).ToString('HH:mm:ss'))) '向上滚动可找回最早一条'
+   Acknowledge $oldest
+   Check ($range.Current.Maximum+@(NoticeButtons).Count -eq $many-1 -and @(NoticeButtons)[0].Current.HelpText.Contains($last.ToString('HH:mm:ss'))) '确认旧提醒后仅减少一条'
+   Check ($p.CloseMainWindow() -and $p.WaitForExit(3000) -and ![RoundWindow]::IsWindowVisible($h)) '退出程序时待确认窗口一同关闭'
    return
  }
  if($FullscreenOnly){
@@ -517,7 +627,12 @@ try{
        $h=[RoundWindow]::VisibleWindow($p.Id,$caption);$now=Get-Date
        if($h -ne 0){
          if(!$want -or $dismissed -or ($now -lt $due.AddSeconds(-4.25)) -or $now -gt $due.AddMilliseconds(350)){throw "$mode 不应显示提醒：$now；执行 $due"}
-         if($h -eq [RoundWindow]::GetForegroundWindow() -or ($now -lt $due -and $focus -ne [RoundWindow]::GetForegroundWindow())){throw "$mode 提醒抢走前台焦点"}
+         $currentFocus=[RoundWindow]::GetForegroundWindow()
+         # Switching between unrelated apps isn't focus stolen by the simulated reminder.
+         if($h -eq $currentFocus -or ($now -lt $due -and $focus -ne $currentFocus -and [RoundWindow]::BelongsTo($currentFocus,$p.Id))){
+           throw "$mode 前台焦点变化 $focus -> $currentFocus，主窗口 $main，提醒 $h，按钮 $([RoundWindow]::VisibleWindow($p.Id,'息屏提醒操作'))"
+         }
+         $focus=$currentFocus
          if(($mode -eq 'tray' -and [RoundWindow]::IsWindowVisible($main)) -or ($mode -eq 'minimized' -and ![RoundWindow]::IsIconic($main)) -or ($mode -eq 'foreground' -and [RoundWindow]::IsIconic($main))){throw "$mode 提醒改变了主窗口状态"}
          $handles+=$h
          try{
@@ -535,7 +650,7 @@ try{
      Check ([RoundWindow]::VisibleWindow($p.Id,$caption) -eq 0) "$mode 执行或取消后无残留浮窗"
      if($want){
        $sequence=@($samples | Select-Object -Unique)
-       Check ($handles.Count -gt 0 -and @($handles|Select-Object -Unique).Count -eq 1 -and $sequence.Count -ge $(if($cancelled){1}else{2}) -and $samples[0] -le 4 -and $samples[-1] -ge 1 -and ($sequence -join ',') -eq (($sequence|Sort-Object -Descending) -join ',')) "$mode 同一浮窗倒数，弹出期间焦点及主窗口状态不变"
+       Check ($handles.Count -gt 0 -and @($handles|Select-Object -Unique).Count -eq 1 -and $sequence.Count -ge $(if($cancelled){1}else{2}) -and $samples[0] -le 4 -and $samples[-1] -ge 1 -and ($sequence -join ',') -eq (($sequence|Sort-Object -Descending) -join ',')) "$mode 同一浮窗倒数，提醒不抢焦点，主窗口状态不变"
      }else{Check ($handles.Count -eq 0) "$mode 不出现息屏预提醒"}
      if($mode -eq 'cancel'){Check ($cancelled -and $dismissed -and !$row.On -and !$fired) '暂停正在提醒的计划立即撤窗，到点不执行'}
      else{Check ($fired -and $fired -ge $due -and $fired -lt $due.AddSeconds(1)) "$mode 仍在计划指定的秒执行"}

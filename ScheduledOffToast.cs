@@ -81,27 +81,29 @@ internal sealed class ScheduledOffToast : IDisposable
         if (!actionWindow.IsVisible) actionWindow.Show();
     }
 
-    public void Notify(DateTime at, bool dark)
+    internal static Window Popup(string title, UIElement content, double width, double height, bool passThrough = false)
     {
-        if (disposed) return;
-        if (window == null) CreateWindow(true);
-        Theme(dark);
-        heading.Text = "定时提醒";
-        countdown.Text = "已到 " + at.ToString("HH:mm:ss");
-        var duration = TimeSpan.FromSeconds(5);
-        deadline = DateTime.Now + duration;
-        SetFade(duration, window.IsVisible ? surface.Opacity : 0);
-        if (!window.IsVisible) window.Show();
-        bool full;
-        Place(ForegroundScreen(out full));
+        var popup = new Window {
+            Title = title, Width = width, Height = height, FontFamily = new FontFamily("Microsoft YaHei UI"),
+            WindowStyle = WindowStyle.None, AllowsTransparency = true, Background = Brushes.Transparent,
+            ResizeMode = ResizeMode.NoResize, ShowActivated = false, ShowInTaskbar = false, Topmost = true,
+            Focusable = false, WindowStartupLocation = WindowStartupLocation.Manual, Content = content
+        };
+        if (!passThrough) popup.Resources.MergedDictionaries.Add(Application.Current.MainWindow.Resources);
+        popup.SourceInitialized += delegate {
+            var hwnd = new WindowInteropHelper(popup).Handle;
+            int style = (GetStyle(hwnd, GwlExStyle) | ExNoActivate | ExToolWindow) & ~ExAppWindow;
+            SetStyle(hwnd, GwlExStyle, passThrough ? style | ExTransparent : style);
+            if (passThrough) return;
+            HwndSource.FromHwnd(hwnd).AddHook(delegate(IntPtr h,int msg,IntPtr w,IntPtr l,ref bool handled){
+                if(msg!=0x21)return IntPtr.Zero;
+                handled=true;return new IntPtr(3); // WM_MOUSEACTIVATE: MA_NOACTIVATE
+            });
+        };
+        return popup;
     }
 
-    public void Expire(DateTime now)
-    {
-        if (deadline.HasValue && now >= deadline.Value) Hide();
-    }
-
-    void CreateWindow(bool notice = false)
+    void CreateWindow()
     {
         var body = new Grid();
         body.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(43) });
@@ -123,23 +125,8 @@ internal sealed class ScheduledOffToast : IDisposable
             CornerRadius = new CornerRadius(18), BorderThickness = new Thickness(1),
             Padding = new Thickness(18,0,16,0), Child = body, IsHitTestVisible = false
         };
-        window = new Window {
-            Title = notice ? "定时提醒" : "即将息屏提醒", Width = notice ? 252 : 368, Height = 78, FontFamily = new FontFamily("Microsoft YaHei UI"),
-            WindowStyle = WindowStyle.None, AllowsTransparency = true, Background = Brushes.Transparent,
-            ResizeMode = ResizeMode.NoResize, ShowActivated = false, ShowInTaskbar = false, Topmost = true,
-            Focusable = false, WindowStartupLocation = WindowStartupLocation.Manual, Content = surface
-        };
-        window.SourceInitialized += delegate {
-            // WS_EX_TRANSPARENT on a layered window passes clicks through even to other processes.
-            var hwnd = new WindowInteropHelper(window).Handle;
-            int style = (GetStyle(hwnd, GwlExStyle) | ExTransparent | ExNoActivate | ExToolWindow) & ~ExAppWindow;
-            SetStyle(hwnd, GwlExStyle, style);
-        };
-        if (notice) {
-            icon.Data = Geometry.Parse("M12,2 A10,10 0 1 0 12,22 A10,10 0 1 0 12,2 M12,6 V12 L16,15");
-            return;
-        }
         // Keep the entire message click-through. Only the button has an interactive HWND.
+        window = Popup("即将息屏提醒", surface, 368, 78, true);
         var skip = new Button {
             Content = "暂不息屏", Focusable = false, Margin = new Thickness(0), FontSize = 14,
             Style = (Style)Application.Current.MainWindow.FindResource(typeof(Button))
@@ -149,22 +136,8 @@ internal sealed class ScheduledOffToast : IDisposable
         skip.Click += delegate {
             if (deadline.HasValue && SkipRequested != null) SkipRequested(deadline.Value);
         };
-        actionWindow = new Window {
-            Title = "息屏提醒操作", Width = 98, Height = 38, FontFamily = window.FontFamily,
-            WindowStyle = WindowStyle.None, AllowsTransparency = true, Background = Brushes.Transparent,
-            ResizeMode = ResizeMode.NoResize, ShowActivated = false, ShowInTaskbar = false, Topmost = true,
-            Focusable = false, WindowStartupLocation = WindowStartupLocation.Manual, Content = skip
-        };
-        actionWindow.Resources.MergedDictionaries.Add(Application.Current.MainWindow.Resources);
+        actionWindow = Popup("息屏提醒操作", skip, 98, 38);
         skip.SetBinding(UIElement.OpacityProperty,new System.Windows.Data.Binding("Opacity"){Source=surface});
-        actionWindow.SourceInitialized += delegate {
-            var hwnd = new WindowInteropHelper(actionWindow).Handle;
-            SetStyle(hwnd,GwlExStyle,(GetStyle(hwnd,GwlExStyle)|ExNoActivate|ExToolWindow)&~ExAppWindow);
-            HwndSource.FromHwnd(hwnd).AddHook(delegate(IntPtr h,int msg,IntPtr w,IntPtr l,ref bool handled){
-                if(msg!=0x21)return IntPtr.Zero;
-                handled=true;return new IntPtr(3); // WM_MOUSEACTIVATE: MA_NOACTIVATE
-            });
-        };
     }
 
     static Brush ColorBrush(string hex) { return (Brush)new BrushConverter().ConvertFromString(hex); }
@@ -179,20 +152,24 @@ internal sealed class ScheduledOffToast : IDisposable
         icon.Stroke = ColorBrush(dark ? "#94E5CD" : "#187562");
     }
 
-    void Place(Forms.Screen screen)
+    internal static void PlacePopup(Window popup, Forms.Screen screen, double right, double bottom)
     {
-        placedOn = screen.DeviceName;
         var area = screen.WorkingArea;
-        var src = (HwndSource)PresentationSource.FromVisual(window);
+        var src = (HwndSource)PresentationSource.FromVisual(popup);
         // Moving between different DPI monitors can change the window's device transform.
         for (int i = 0; i < 2; i++) {
             var scale = src.CompositionTarget.TransformToDevice;
-            int x = Math.Max(area.Left, area.Right - (int)Math.Ceiling((window.Width + 16) * scale.M11));
-            int y = Math.Max(area.Top, area.Bottom - (int)Math.Ceiling((window.Height + (actionWindow == null ? 106 : 16)) * scale.M22));
+            int x = Math.Max(area.Left, area.Right - (int)Math.Ceiling((popup.Width + right) * scale.M11));
+            int y = Math.Max(area.Top, area.Bottom - (int)Math.Ceiling((popup.Height + bottom) * scale.M22));
             SetWindowPos(src.Handle, IntPtr.Zero, x, y, 0, 0, NoSize | NoZOrder | NoActivate);
             if (scale == src.CompositionTarget.TransformToDevice) break;
         }
-        if(actionWindow==null)return;
+    }
+
+    void Place(Forms.Screen screen)
+    {
+        placedOn = screen.DeviceName;
+        PlacePopup(window, screen, 16, 16);
         if(actionWindow.Owner==null)actionWindow.Owner=window;
         var point=window.PointToScreen(new Point(window.Width-actionWindow.Width-16,20));
         var actionHandle=new WindowInteropHelper(actionWindow).EnsureHandle();
