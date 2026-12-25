@@ -108,6 +108,7 @@ $tomorrow = (Get-Date).AddDays(1).ToString('yyyy-MM-dd')
 标准输出为单行 UTF-8 JSON。顶层 `ok` 表示请求成功；只读请求的 `preview` 和 `applied` 均为假。写请求中 `preview:true` 表示未执行，`applied:true` 表示已处理，`data.changed:false` 表示原本就是目标状态。计划版本号 `revision` 在计划变化、总开关切换或主程序重启后失效。
 
 - `status` 的 `data.nextOffAt` 是与界面一致的预计时间，`nextOffSource` 表示来源；键鼠操作可能改变预计时间。`nextTimedOffAt` 只算到点息屏，`nextWakeAt` 只算亮屏。`activeWindow` 是当前生效的分时计划，`idleOffAt` 是当前无操作预计息屏时间。没有可用时间时返回 `null`。
+- v1.10.0 起，同一秒有多种息屏来源时，`nextOffSource` 显示「多项同时」。主界面的「跳过下次息屏」直接针对预报；CLI 的 `skip` 仍只处理正在显示的息屏前提醒。提前跳过某条到点计划请用 `plans skip` 指定 ID 和日期。
 - 计划的 `enabled` 表示单条开启，`effective` 表示未过期且未受总开关或手动优先抑制，`active` 仅指正在生效的分时时段。分时的 `nextAt` 是下一次开始时间，不是预计息屏时间。
 - `skippedDates` 是按计划指定的跳过日期数组，与弹窗或全屏保护记录的 `skippedOn` 独立。重复跳过或恢复同一日期返回 `changed: false`。修改时刻会保留对应日期，修改重复规则时只保留仍然匹配的日期。
 - 退出码：`0` 成功，`2` 参数错误，`3` 未连接，`4` 未找到计划或可跳过的提醒，`5` 冲突、版本过期或界面忙，`6` 保存或操作失败，`7` 结果未知。失败看 `error.code`、`error.message` 和 `error.details`。结果未知时先回读，不能直接重复执行。跳过时若 `data.saved:false`，本次已在内存跳过，但重启后可能失效。

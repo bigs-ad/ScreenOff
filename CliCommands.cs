@@ -84,8 +84,7 @@ internal sealed partial class RoundApp
         var active=plansEnabled&&!manual?plans.Find(p=>p.Active(now)):null;
         var wake=plans.Where(p=>plansEnabled&&p.Wake&&!p.NotifyOnly&&!p.IdleWindow)
             .Select(p=>p.Next(now)).DefaultIfEmpty(DateTime.MaxValue).Min();
-        string source;DateTime timed;
-        var next=FindNextOff(now,out timed,out source);
+        var next=FindNextOff(now);
         int pid;
         using(var process=Process.GetCurrentProcess())pid=process.Id;
         return new {
@@ -96,7 +95,7 @@ internal sealed partial class RoundApp
             manualIdle=new {enabled=manual,seconds=IdleSeconds()},
             activeWindow=DescribePlan(active,now),
             idleOffAt=idlePrediction.HasValue?Stamp(idlePrediction.Value):null,
-            nextOffAt=Stamp(next),nextOffSource=source,nextTimedOffAt=Stamp(timed),nextWakeAt=Stamp(wake),
+            nextOffAt=Stamp(next.At),nextOffSource=next.Source,nextTimedOffAt=Stamp(next.Timed),nextWakeAt=Stamp(wake),
             reminder=new {enabled=reminderEnabled,seconds=reminderSeconds},
             skipDue=skipDeadline.HasValue&&skipDeadline.Value>now&&plansEnabled&&reminderEnabled
                 ?Stamp(skipDeadline.Value):null
@@ -265,7 +264,6 @@ internal sealed partial class RoundApp
                 sliders[1].Value=seconds/60%60;sliders[2].Value=seconds%60;
             }
             StartStop();
-            UpdateTimedStatus(DateTime.Now);
         }
         return new {changed,previousSeconds,running=run,seconds};
     }

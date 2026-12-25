@@ -130,7 +130,7 @@ internal sealed partial class RoundApp
             new[]{"#F6F8F8","#E5EBEA","#BAC8C5","#172B27","#4E6660","#187562","#BAE9D8","#123F32","#EDF2F0"};
         for(int i=0;i<keys.Length;i++)win.Resources[keys[i]]=new SolidColorBrush((Color)ColorConverter.ConvertFromString(colors[i]));
     }
-    void Feedback(string s){note.Text=s;drawerNote.Text=s;}
+    void Feedback(string s){note.Text=s;drawerNote.Text=s;note.ToolTip=s;drawerNote.ToolTip=s;}
     void RestoreWindow(){
         if(closing)return;
         win.ShowInTaskbar=true;win.Show();win.WindowState=WindowState.Normal;win.Activate();
@@ -438,15 +438,7 @@ internal sealed partial class RoundApp
         save=Put(rr,4,Btn("添加计划",Save));cancel=Put(rr,5,Btn("取消编辑",EndEdit));cancel.Visibility=Visibility.Hidden;
         weekMask=1<<(int)DateTime.Today.DayOfWeek;rules[1].IsChecked=true;
         BuildDrawer();
-        var footer=Row(root,24,0,327);
-        Grid.SetRow(footer,1);
-        footer.VerticalAlignment=VerticalAlignment.Center;
-        footer.Margin=new Thickness(planPanel.Padding.Left+rules[0].Margin.Left,0,32,0);
-        note=Put(footer,0,Text("",13,"Mute"));
-        var summary=Put(footer,1,new StackPanel{Orientation=Orientation.Horizontal,HorizontalAlignment=HorizontalAlignment.Right});
-        summary.Children.Add(Text("预计下次息屏",13,"Mute"));
-        forecast=Text("暂无",14,"Accent");forecast.Margin=new Thickness(9,0,0,0);summary.Children.Add(forecast);
-        AutomationProperties.SetAutomationId(forecast,"NextScreenOff");
+        BuildForecast(planPanel.Padding.Left+rules[0].Margin.Left);
         try{if(File.Exists(file))plans=json.Deserialize<List<ScreenPlan>>(File.ReadAllText(file));if(plans==null||plans.Any(p=>p==null||p.Mode<0||p.Mode>2||p.Minute<0||p.Minute>=1440||p.Second<0||p.Second>59||p.DateTicks<0||p.DateTicks>DateTime.MaxValue.Date.Ticks||(p.IdleWindow&&(p.EndSecond<0||p.EndSecond>=86400||p.EndSecond==p.Minute*60+p.Second||p.IdleSeconds<=0||p.IdleSeconds>=86400))||String.IsNullOrEmpty(p.Id))||plans.GroupBy(p=>p.Id).Any(g=>g.Count()>1))throw new InvalidDataException();}
         catch(Exception){plans=new List<ScreenPlan>();locked=true;windowPlan.IsEnabled=save.IsEnabled=false;SetPlanAction(false,false);Feedback("无法读取计划，已保留原文件。");}
         if(!File.Exists(Path.Combine(folder,ManualIdleFile)) && idleSwitch.IsChecked==true){
@@ -550,7 +542,15 @@ internal sealed partial class RoundApp
     int Seconds(){int h;return Int32.TryParse(hours.Text,out h)&&h>=0&&h<=1440?h*3600+(int)sliders[1].Value*60+(int)sliders[2].Value:-1;}
     void Sync(){if(start==null)return;int n=Seconds();if(!elapsed.IsRunning){duration.Text=n<0?"--:--:--":Fmt(n);string[] units={n>=3600?n/3600+" 小时":"",n/60%60>0?n/60%60+" 分钟":"",n%60>0?n%60+" 秒":""};start.Content=n<0?"小时范围：0 至 1440":n==0?"开始倒计时":"开始 "+String.Join(" ",units.Where(x=>x!=""))+"倒计时";start.IsEnabled=n>0;}for(int i=0;i<7;i++)chips[i].IsChecked=n==presets[i]*60;for(int i=1;i<=2;i++)digits[i].Text=((int)sliders[i].Value).ToString("00");}
     void EnableDuration(bool b){hours.IsEnabled=b;foreach(var s in sliders.Take(3))s.IsEnabled=b;foreach(var c in chips)c.IsEnabled=b;}
-    void StartStop(){if(elapsed.IsRunning){elapsed.Reset();EnableDuration(true);Sync();status.Text="倒计时已取消";return;}limit=Seconds();if(limit<=0)return;elapsed.Restart();EnableDuration(false);start.Content="取消倒计时";status.Text="倒计时运行中";}
+    void StartStop(){
+        if(elapsed.IsRunning){
+            elapsed.Reset();EnableDuration(true);Sync();status.Text="倒计时已取消";
+        }else{
+            limit=Seconds();if(limit<=0)return;
+            countdownRun++;elapsed.Restart();EnableDuration(false);start.Content="取消倒计时";status.Text="倒计时运行中";
+        }
+        UpdateTimedStatus(DateTime.Now);
+    }
     string Off(){bool sent;return Off(out sent);}
     string Off(out bool sent){
         UIntPtr result;
@@ -644,6 +644,8 @@ internal sealed partial class RoundApp
         bool manual=idleSwitch.IsChecked==true,hasWindows=plans.Any(p=>p.IdleWindow);
         bool scheduled=!manual&&hasWindows;
         DateTime time=DateTime.Now;
+        if(idleSkips.Count>0)
+            foreach(var slot in idleSkips.Keys.Where(s=>!PeriodValid(s,manual,time)).ToArray())idleSkips.Remove(slot);
         var active=scheduled&&plansEnabled?plans.Find(p=>p.Active(time)):null;
         if(!manual){
             planDetails.Visibility=active==null?Visibility.Collapsed:Visibility.Visible;
@@ -670,18 +672,15 @@ internal sealed partial class RoundApp
         if(!GetLastInputInfo(ref info)){sampled=false;if(active!=null)planRemaining.Text="—";return;}
         uint now=unchecked((uint)Environment.TickCount);
         uint threshold=(uint)seconds*1000U;
-        if(IdleDue(now,info.Time,threshold)){
+        currentPeriod=new IdlePeriod(active,time,seconds);
+        if(ShouldFireIdle(now,info.Time,currentPeriod)){
             string result=(manual?"手动无操作息屏：":"分时无操作息屏：")+Off();
             RunMonitor.Log(result);Feedback(result);
         }
-        if(!idleFired)idlePrediction=time.AddMilliseconds(IdleRemaining(now,threshold));
-        if(active!=null){
-            uint left=IdleRemaining(now,threshold);
-            var end=time.Date.AddSeconds(active.EndSecond);
-            if(end<=time)end=end.AddDays(1);
-            if(idlePrediction>=end)idlePrediction=null;
-            planRemaining.Text=idleFired?"已触发":left>=(end-time).TotalMilliseconds?"本时段内不触发":Fmt((int)((left+999)/1000));
-        }
+        long left=IdleRemaining(now,threshold)+ExtraIdleMs(currentPeriod);
+        if(!idleFired&&left*TimeSpan.TicksPerMillisecond<currentPeriod.EndTicks-time.Ticks)
+            idlePrediction=time.AddMilliseconds(left);
+        if(active!=null)planRemaining.Text=idleFired?"已触发":!idlePrediction.HasValue?"本时段内不触发":Fmt((int)((left+999)/1000));
     }
     List<string> Skippable(DateTime due,DateTime now){
         if(!plansEnabled||!reminderEnabled||now>=due||skipDeadline!=due)return new List<string>();
@@ -727,34 +726,6 @@ internal sealed partial class RoundApp
         }
         string label=skipKey==0?"快捷键被占用，请点击按钮":"暂不息屏 · Ctrl + Shift + F"+(skipKey-111);
         offToast.Update(due,now,dark,label,protectFullscreen);
-    }
-    DateTime FindNextOff(DateTime now,out DateTime timedOff,out string bestSource){
-        DateTime best=DateTime.MaxValue;timedOff=DateTime.MaxValue;string source="";
-        Action<DateTime,string> consider=(t,s)=>{if(t<best){best=t;source=s;}};
-        bool manual=idleSwitch.IsChecked==true;
-        if(plansEnabled){
-            foreach(var p in plans){
-                if(!p.On||p.Wake||p.NotifyOnly||(manual&&p.IdleWindow))continue;
-                var next=p.Next(now);
-                if(next==DateTime.MaxValue)continue;
-                if(!p.IdleWindow){
-                    if(next<timedOff)timedOff=next;
-                    consider(next,"到点计划");
-                }else if(p.IdleSeconds>0&&p.IdleSeconds<(p.EndSecond-p.Minute*60-p.Second+86400)%86400)
-                    consider(next.AddSeconds(p.IdleSeconds),"分时息屏");
-            }
-        }
-        if(elapsed.IsRunning)consider(now.AddSeconds(Math.Max(0,limit-elapsed.Elapsed.TotalSeconds)),"倒计时");
-        if(idlePrediction.HasValue)consider(idlePrediction.Value,manual?"手动无操作":"分时息屏");
-        bestSource=source;
-        return best;
-    }
-    void UpdateTimedStatus(DateTime now){
-        DateTime timedOff;string source;
-        DateTime best=FindNextOff(now,out timedOff,out source);
-        string display=best==DateTime.MaxValue?"暂无":(best.Date==now.Date?"":best.Date==now.Date.AddDays(1)?"明天 ":best.ToString("yyyy-MM-dd "))+best.ToString("HH:mm:ss")+" · "+source;
-        if(forecast.Text!=display)forecast.Text=display;
-        UpdateReminder(now,timedOff);
     }
     uint IdleRemaining(uint now,uint threshold){
         uint elapsed=Math.Min(unchecked(now-armedAt),unchecked(now-lastInput));
@@ -958,6 +929,7 @@ internal sealed partial class RoundApp
         if(!ConflictingAction(candidate,now)&&Commit(next))Render();
     }
     void Actions(){
+        RefreshSkipButton();
         var p=Pick;
         edit.IsEnabled=p!=null&&editing==null;
         pause.IsEnabled=delete.IsEnabled=p!=null;
@@ -1128,6 +1100,7 @@ internal sealed partial class RoundApp
         var mainMask=ModalMask((Grid)win.FindName("MainSurface"),30);
         var drawerMask=DrawerOpen?ModalMask(drawerLayers,20):null;
         var layer=overlay=inDrawer?drawerMask:mainMask;
+        RefreshSkipButton();
         secondaryMask=inDrawer?mainMask:drawerMask;
         if(secondaryMask!=null)OutsideClick(secondaryMask,null,Dismiss);
         var pane=new StackPanel{Width=310};
@@ -1156,7 +1129,13 @@ internal sealed partial class RoundApp
             if(outside)close();
         };
     }
-    void Dismiss(){if(overlay==null)return;((Panel)overlay.Parent).Children.Remove(overlay);overlay=null;if(secondaryMask!=null){((Panel)secondaryMask.Parent).Children.Remove(secondaryMask);secondaryMask=null;}drawerContent.IsEnabled=true;main.IsEnabled=true;if(restore!=null)Keyboard.Focus(restore);}
+    void Dismiss(){
+        if(overlay==null)return;
+        ((Panel)overlay.Parent).Children.Remove(overlay);overlay=null;
+        if(secondaryMask!=null){((Panel)secondaryMask.Parent).Children.Remove(secondaryMask);secondaryMask=null;}
+        drawerContent.IsEnabled=true;main.IsEnabled=true;RefreshSkipButton();
+        if(restore!=null)Keyboard.Focus(restore);
+    }
     void ConfirmDelete(){var p=Pick;if(p==null||!DrawerOpen||drawerClosing)return;var pane=Dialog("删除选中的计划？",true);var r=Row(pane,42,0,0);Put(r,0,Btn("取消",Dismiss)).Focus();Put(r,1,Btn("确认删除",()=>{Dismiss();if(Commit(plans.Where(x=>x.Id!=p.Id).ToList())){if(editing==p.Id)EndEdit();selected=null;Render();Feedback("计划已删除");}}));}
     void Calendar(DateTime selection,bool timeline=false)
     {
