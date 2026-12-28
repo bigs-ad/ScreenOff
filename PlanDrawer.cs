@@ -40,7 +40,7 @@ internal sealed partial class RoundApp
             win.Resources[keys[i]]=new SolidColorBrush((Color)ColorConverter.ConvertFromString(colors[i]));
     }
 
-    static FrameworkElement Glyph(string path, double size, string color)
+    internal static FrameworkElement Glyph(string path, double size, string color)
     {
         var icon = new System.Windows.Shapes.Path {
             Data=Geometry.Parse(path), Width=size, Height=size, Stretch=Stretch.Uniform,

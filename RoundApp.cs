@@ -273,6 +273,7 @@ internal sealed partial class RoundApp
         return sent;
     }
     const string ReminderFile="scheduled-off-reminder.txt";
+    const int MaxReminderSeconds=3*60;
     const string ProtectFlag="fullscreen-protection.flag", SilentFlag="reminder-silent.flag";
     bool protectFullscreen, silent;
     DateTime? skipDeadline;
@@ -289,7 +290,7 @@ internal sealed partial class RoundApp
         try{
             int value;var path=Path.Combine(folder,ReminderFile);
             if(!File.Exists(path)||!Int32.TryParse(File.ReadAllText(path),out value)||
-               value==0||value < -30||value>30)return;
+               value==0||value < -MaxReminderSeconds||value>MaxReminderSeconds)return;
             reminderEnabled=value>0;reminderSeconds=Math.Abs(value);
         }catch(IOException){}catch(UnauthorizedAccessException){}
     }
@@ -301,18 +302,18 @@ internal sealed partial class RoundApp
         reminderEnabled=enabled;reminderSeconds=seconds;UpdateTimedStatus(DateTime.Now);
     }
     void ReminderSettings(StackPanel pane,TextBlock message){
-        var slider=SliderFor("息屏提醒提前秒数",30,reminderSeconds);
+        var slider=SliderFor("息屏提醒提前秒数",MaxReminderSeconds,reminderSeconds);
         slider.Minimum=1;slider.IsEnabled=reminderEnabled;
         SettingRow(pane,"定时息屏前提醒",reminderEnabled,on=>{
             SaveReminderSettings(on,reminderSeconds);slider.IsEnabled=on;
         },message);
-        var row=Row(pane,32,48,0,52);Put(row,0,Text("提前",13,"Mute"));Put(row,1,slider);
-        var value=Put(row,2,Text(reminderSeconds+" 秒",14,"Accent"));value.TextAlignment=TextAlignment.Right;
+        var row=Row(pane,32,36,0,76);Put(row,0,Text("提前",13,"Mute"));Put(row,1,slider);
+        var value=Put(row,2,Text(ScheduledOffToast.LeadTime(reminderSeconds),14,"Accent"));value.TextAlignment=TextAlignment.Right;
         slider.ValueChanged+=delegate{
             int seconds=(int)slider.Value;if(seconds==reminderSeconds)return;
             try{SaveReminderSettings(reminderEnabled,seconds);message.Text="设置已保存";}
             catch(Exception){slider.Value=reminderSeconds;message.Text="保存失败，设置未更改";}
-            value.Text=reminderSeconds+" 秒";
+            value.Text=ScheduledOffToast.LeadTime(reminderSeconds);
         };
     }
     void StartupDialog(){

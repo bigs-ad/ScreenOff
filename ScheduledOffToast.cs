@@ -13,6 +13,8 @@ internal sealed class ScheduledOffToast : IDisposable
     const int GwlExStyle = -20, ExTransparent = 0x20, ExToolWindow = 0x80,
               ExAppWindow = 0x40000, ExNoActivate = 0x08000000;
     const uint NoSize = 0x1, NoZOrder = 0x4, NoActivate = 0x10;
+    const double ActionInset = 8, SkipWidth = 88, CloseSize = 28, ActionGap = 10;
+    const double ActionWidth = SkipWidth + ActionGap + CloseSize;
     [DllImport("user32.dll", EntryPoint = "GetWindowLongW")]
     static extern int GetStyle(IntPtr hwnd, int index);
     [DllImport("user32.dll", EntryPoint = "SetWindowLongW")]
@@ -25,7 +27,7 @@ internal sealed class ScheduledOffToast : IDisposable
     SoftUI.ContinuousBorder surface;
     TextBlock heading, countdown;
     System.Windows.Shapes.Path icon;
-    DateTime? deadline;
+    DateTime? deadline, dismissedDeadline;
     bool? darkTheme;
     bool disposed;
 
@@ -55,10 +57,18 @@ internal sealed class ScheduledOffToast : IDisposable
         return screen;
     }
 
+    internal static string LeadTime(int seconds)
+    {
+        if (seconds < 60) return seconds + " 秒";
+        int rest = seconds % 60;
+        return seconds / 60 + (rest == 0 ? " 分钟" : " 分 " + rest + " 秒");
+    }
+
     string placedOn;
     public void Update(DateTime due, DateTime now, bool dark, string shortcut, bool protect)
     {
-        if (disposed) return;
+        // The scheduler still owns the shortcut and CLI skip window after the user hides the toast.
+        if (disposed || dismissedDeadline == due) return;
         var left = due - now;
         if (left <= TimeSpan.Zero) { Hide(); return; }
         if (window == null) CreateWindow();
@@ -68,7 +78,7 @@ internal sealed class ScheduledOffToast : IDisposable
         var screen = ForegroundScreen(out full);
         heading.Text = shortcut;
         if (protect && full) countdown.Text = "保持全屏将跳过本次";
-        else countdown.Text = "还有 " + seconds + " 秒即将息屏";
+        else countdown.Text = seconds < 60 ? "还有 " + LeadTime(seconds) + "即将息屏" : LeadTime(seconds) + "后息屏";
         if (deadline == due) {
             if (placedOn != screen.DeviceName) Place(screen);
             return;
@@ -123,21 +133,40 @@ internal sealed class ScheduledOffToast : IDisposable
         Grid.SetColumn(copy, 1); body.Children.Add(copy);
         surface = new SoftUI.ContinuousBorder {
             CornerRadius = new CornerRadius(18), BorderThickness = new Thickness(1),
-            Padding = new Thickness(18,0,16,0), Child = body, IsHitTestVisible = false
+            Padding = new Thickness(18,0,ActionWidth + ActionInset + 6,0), Child = body, IsHitTestVisible = false
         };
-        // Keep the entire message click-through. Only the button has an interactive HWND.
+        // Only the two buttons share an interactive window. The message stays click-through.
         window = Popup("即将息屏提醒", surface, 368, 78, true);
+        var actions = new Grid();
+        var style = (Style)Application.Current.MainWindow.FindResource(typeof(Button));
         var skip = new Button {
             Content = "暂不息屏", Focusable = false, Margin = new Thickness(0), FontSize = 14,
-            Style = (Style)Application.Current.MainWindow.FindResource(typeof(Button))
+            Style = style, Width = SkipWidth, Height = 38, Padding = new Thickness(6,0,6,0),
+            HorizontalAlignment = HorizontalAlignment.Left, VerticalAlignment = VerticalAlignment.Bottom
         };
         skip.SetResourceReference(Control.BackgroundProperty,"Active");
         skip.SetResourceReference(Control.ForegroundProperty,"ActiveInk");
         skip.Click += delegate {
             if (deadline.HasValue && SkipRequested != null) SkipRequested(deadline.Value);
         };
-        actionWindow = Popup("息屏提醒操作", skip, 98, 38);
-        skip.SetBinding(UIElement.OpacityProperty,new System.Windows.Data.Binding("Opacity"){Source=surface});
+        actions.Children.Add(skip);
+        var close = new Button {
+            Content = RoundApp.Glyph("M18 6 6 18 M6 6l12 12", 12, "Mute"),
+            Focusable = false, Margin = new Thickness(0), Padding = new Thickness(0),
+            Style = style, Width = CloseSize, Height = CloseSize,
+            HorizontalAlignment = HorizontalAlignment.Right, VerticalAlignment = VerticalAlignment.Top,
+            ToolTip = "仅关闭提醒，到点仍会息屏"
+        };
+        AutomationProperties.SetName(close, "关闭息屏提醒");
+        AutomationProperties.SetHelpText(close, (string)close.ToolTip);
+        close.Click += delegate {
+            if (!deadline.HasValue) return;
+            dismissedDeadline = deadline;
+            Hide();
+        };
+        actions.Children.Add(close);
+        actionWindow = Popup("息屏提醒操作", actions, ActionWidth, 50);
+        actions.SetBinding(UIElement.OpacityProperty,new System.Windows.Data.Binding("Opacity"){Source=surface});
     }
 
     static Brush ColorBrush(string hex) { return (Brush)new BrushConverter().ConvertFromString(hex); }
@@ -171,7 +200,7 @@ internal sealed class ScheduledOffToast : IDisposable
         placedOn = screen.DeviceName;
         PlacePopup(window, screen, 16, 16);
         if(actionWindow.Owner==null)actionWindow.Owner=window;
-        var point=window.PointToScreen(new Point(window.Width-actionWindow.Width-16,20));
+        var point=window.PointToScreen(new Point(window.Width-actionWindow.Width-ActionInset,ActionInset));
         var actionHandle=new WindowInteropHelper(actionWindow).EnsureHandle();
         SetWindowPos(actionHandle,IntPtr.Zero,(int)Math.Round(point.X),(int)Math.Round(point.Y),0,0,NoSize|NoZOrder|NoActivate);
     }

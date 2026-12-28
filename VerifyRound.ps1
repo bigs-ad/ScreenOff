@@ -88,6 +88,15 @@ function El($name){
 }
 function Act($name,$pattern,$method){$e=El $name;if(!$e -or !$e.Current.IsEnabled){throw "不可用: $name"};$e.GetCurrentPattern($pattern).$method();Start-Sleep -Milliseconds 90}
 function Click($s){Act $s ([System.Windows.Automation.InvokePattern]::Pattern) 'Invoke'}
+function DismissOffReminder {
+ $buttons=[RoundWindow]::VisibleWindow($p.Id,'息屏提醒操作')
+ $hostElement=[System.Windows.Automation.AutomationElement]::FromHandle($buttons)
+ $condition=[System.Windows.Automation.PropertyCondition]::new([System.Windows.Automation.AutomationElement]::NameProperty,'关闭息屏提醒')
+ $close=$hostElement.FindFirst([System.Windows.Automation.TreeScope]::Descendants,$condition)
+ $close.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke()
+ Start-Sleep -Milliseconds 350
+ Check ([RoundWindow]::VisibleWindow($p.Id,'即将息屏提醒') -eq 0 -and [RoundWindow]::VisibleWindow($p.Id,'息屏提醒操作') -eq 0) '关闭提醒同时隐藏提示和按钮'
+}
 function WaitFold {for($i=0;$i -lt 30;$i++){if(!(El '收起计划列表')){return};Start-Sleep -Milliseconds 20};throw '抽屉未完成收起'}
 function ClickAt($label,$window){
  $target=$p.MainWindowHandle;$frame=$r.Current.BoundingRectangle
@@ -516,9 +525,11 @@ try{
    $root=[System.Windows.Automation.AutomationElement]::FromHandle($h)
    $labels=$root.FindAll([System.Windows.Automation.TreeScope]::Descendants,[System.Windows.Automation.Condition]::TrueCondition) | ForEach-Object {$_.Current.Name}
    Check ($labels -contains '暂不息屏 · Ctrl + Shift + F8' -and [RoundWindow]::GetForegroundWindow() -eq $main) '快捷键注册且未抢焦点'
+   DismissOffReminder
+   Check (@(ReadRows | Where-Object SkippedDay).Count -eq 0) '关闭弹窗本身不跳过计划'
    [Windows.Forms.SendKeys]::SendWait('^+{F8}')
    Start-Sleep -Milliseconds 500
-   Check (@(ReadRows | Where-Object SkippedDay).Count -eq 1) '快捷键只跳过本次'
+   Check (@(ReadRows | Where-Object SkippedDay).Count -eq 1) '关闭弹窗后快捷键仍能只跳过本次'
    Check ([RoundWindow]::RegisterHotKey([IntPtr]::Zero,99,6,119)) '跳过后立即释放快捷键'
    [RoundWindow]::UnregisterHotKey([IntPtr]::Zero,99)|Out-Null
    $bounds=[Windows.Forms.Screen]::FromHandle($main).Bounds
@@ -575,16 +586,19 @@ try{
    $setting='定时息屏前提醒开关';$lead='息屏提醒提前秒数';$caption='即将息屏提醒'
    Click '设置'
    $slider=(El $lead).GetCurrentPattern($range)
-   Check ((El $setting).GetCurrentPattern($toggle).Current.ToggleState -eq 'On' -and $slider.Current.Value -eq 5 -and $slider.Current.Minimum -eq 1 -and $slider.Current.Maximum -eq 30) '默认开启提前 5 秒提醒，可选 1 至 30 秒'
-   $slider.SetValue(4)
+   Check ((El $setting).GetCurrentPattern($toggle).Current.ToggleState -eq 'On' -and $slider.Current.Value -eq 5 -and $slider.Current.Minimum -eq 1 -and $slider.Current.Maximum -eq 180) '默认开启提前 5 秒提醒，可选 1 秒至 3 分钟'
+   $slider.SetValue(180)
    Act $setting $toggle 'Toggle'
    Click '完成'
    CloseTest
    Launch
    Click '设置'
-   Check ((El $setting).GetCurrentPattern($toggle).Current.ToggleState -eq 'Off' -and (El $lead).GetCurrentPattern($range).Current.Value -eq 4) '重启保留关闭状态和自定提前量'
+   Check ((El $setting).GetCurrentPattern($toggle).Current.ToggleState -eq 'Off' -and (El $lead).GetCurrentPattern($range).Current.Value -eq 180) '重启保留关闭状态和 3 分钟提前量'
+   Act $setting $toggle 'Toggle'
+   (El $lead).GetCurrentPattern($range).SetValue(4)
+   Act $setting $toggle 'Toggle'
    Click '完成'
-   foreach($mode in 'disabled','foreground','minimized','cancel','wake','countdown','idleWindow','tray'){
+   foreach($mode in 'disabled','foreground','minimized','dismiss','cancel','wake','countdown','idleWindow','tray'){
      if($mode -ne 'disabled'){
        CloseTest
        if(!$p.WaitForExit(5000)){throw '上一个模拟进程尚未退出'}
@@ -627,7 +641,7 @@ try{
      $main=$p.MainWindowHandle
      if($mode -in 'minimized','tray'){Click '最小化';Start-Sleep -Milliseconds 250}
      $focus=[RoundWindow]::GetForegroundWindow()
-     $samples=@();$handles=@();$fired=$null;$cancelled=$false;$dismissed=$false
+     $samples=@();$handles=@();$fired=$null;$cancelled=$false;$dismissed=$false;$closedByUser=$false
      $want=$mode -notin 'disabled','wake'
      $deadline=$due.AddSeconds(2)
      do{
@@ -649,6 +663,11 @@ try{
            if($mode -eq 'foreground' -and $samples[-1] -eq 3 -and !(Test-Path -LiteralPath (Join-Path $env:SCREENOFF_TEST_DIR '预提醒.png'))){Snap '预提醒.png' $root $h;Write-Verbose -Verbose "提醒预览：$env:SCREENOFF_TEST_DIR\预提醒.png"}
          }catch [System.Windows.Automation.ElementNotAvailableException]{}
          if($mode -eq 'cancel' -and !$cancelled -and $samples.Count){Click '暂停';$cancelled=$true}
+         if($mode -eq 'dismiss' -and !$closedByUser -and @($samples | Select-Object -Unique).Count -ge 2){
+           DismissOffReminder
+           $closedByUser=$true
+           $dismissed=$true
+         }
        }elseif($handles.Count){$dismissed=$true}
        $row=ReadRows
        if($row.LastDay -eq $due.Date.Ticks -and !$fired){$fired=Get-Date}
@@ -661,6 +680,7 @@ try{
      }else{Check ($handles.Count -eq 0) "$mode 不出现息屏预提醒"}
      if($mode -eq 'cancel'){Check ($cancelled -and $dismissed -and !$row.On -and !$fired) '暂停正在提醒的计划立即撤窗，到点不执行'}
      else{Check ($fired -and $fired -ge $due -and $fired -lt $due.AddSeconds(1)) "$mode 仍在计划指定的秒执行"}
+     if($mode -eq 'dismiss'){Check ($closedByUser -and $row.On -and !$row.SkippedDay -and !$row.SkippedDates) '关闭后不重弹，不跳过本次或暂停后续计划'}
    }
    return
  }
